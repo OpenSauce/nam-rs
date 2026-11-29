@@ -1,0 +1,32 @@
+version: 2
+updates:
+  # Rust dependencies (Cargo.toml + the committed Cargo.lock).
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      # One PR a week for compatible bumps; majors arrive on their own.
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  # Actions used by .github/workflows.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # The NAMCore oracle submodule (tests/oracle) is deliberately not listed: it is the
+  # pinned parity reference and is bumped by hand.

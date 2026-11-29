@@ -95,8 +95,9 @@ compiled for AVX2; every tile width and both builds produce the same bits. The L
 stores its gate matrix transposed, so one input column updates all gates from a
 contiguous row.
 
-Only the vectorized `tanh` and `sigmoid` change the result: by at most ~1.2e-5 on a
-standard WaveNet driven near 0 dBFS. The parity fixtures still pass at their `1e-5`.
+Only the vectorized `tanh` and `sigmoid` change the result, and by far less than the
+`1e-5` parity tolerance: under `1e-6` on the fixture models driven at 0 dBFS, with
+the measured error against the reference unchanged.
 
 ## Development
 

@@ -138,10 +138,11 @@
 //! A `.nam` file declares the version of the format it is written in, and the loaders
 //! accept the versions NAM Core loads: `0.5.0` up to any `0.7.x`. Every other fails
 //! with [`Error::UnsupportedVersion`], which carries the version: an older file, a
-//! newer minor or major version, or a `version` that is not three dot-separated
-//! numbers. The check comes before the file's `config` is read, so a file that is too
-//! old or too new says so, where it would otherwise fail on whichever field its
-//! format lacks.
+//! newer minor or major version, or a `version` string that is not three
+//! dot-separated numbers. (A `version` that is not a string at all is not a `.nam`
+//! document, and fails with [`Error::Json`].) The check comes before the file's
+//! `config` is read, so a file that is too old or too new says so, where it would
+//! otherwise fail on whichever field its format lacks.
 //!
 //! `0.7.0` is the latest version NAM Core supports in full. It treats a later `0.7.x`
 //! as partially supported: it prints a warning and loads the file anyway. Such a file
@@ -150,7 +151,9 @@
 //! yourself if you want to tell the user.
 //!
 //! A nested model, a `condition_dsp` or a container's submodel, declares a version of
-//! its own. Each is held to the same range, as in NAM Core.
+//! its own. Each is held to the same range, as in NAM Core, and each can be a later
+//! `0.7.x` when the file's own version is not, so a host that warns should look at
+//! the nested versions too.
 //!
 //! ## Prewarm and state
 //!
@@ -233,9 +236,10 @@
 //!
 //! All four share one parser, so they accept the same documents and report a bad one
 //! the same way: [`Error::UnsupportedVersion`] for a [file version](#file-versions)
-//! outside the supported range, [`Error::UnsupportedArchitecture`] for an
-//! architecture this crate does not run, and [`Error::Json`] for anything else that
-//! is not a `.nam` document. The one difference is input that is not UTF-8:
+//! outside the supported range, [`Error::UnsupportedArchitecture`] when the file's
+//! own architecture is one this crate does not run, and [`Error::Json`] for anything
+//! else that is not a `.nam` document this crate reads, a nested model of such an
+//! architecture included. The one difference is input that is not UTF-8:
 //! `from_file` reads text, so it fails with [`Error::Io`], where the byte loaders
 //! report [`Error::Json`].
 //!

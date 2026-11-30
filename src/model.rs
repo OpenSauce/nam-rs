@@ -99,7 +99,8 @@ pub struct NamModel {
     /// a file that parsed is in that range. A `0.7.x` after `0.7.0` is one NAM Core
     /// supports only partially and warns about; it loads here without comment, so
     /// compare this field if you want to tell the user. A nested model carries a
-    /// version of its own, held to the same range.
+    /// version of its own, held to the same range, and it can be a later `0.7.x`
+    /// when this one is not.
     pub version: String,
     /// Model architecture, e.g. `"WaveNet"`.
     pub architecture: String,

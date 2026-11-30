@@ -24,7 +24,7 @@ pub enum Error {
     ///
     /// The accepted versions are the ones NAM Core loads: `0.5.0` up to any `0.7.x`.
     /// An older file, one of a newer minor or major version, and one whose `version`
-    /// is not three dot-separated numbers are all refused, and before the `config`
+    /// string is not three dot-separated numbers are all refused, and before the `config`
     /// is read, so a file of another version is reported as that and not as a
     /// [`Json`](Self::Json) error about a field it lacks.
     ///

@@ -99,6 +99,45 @@ fn an_oversized_dilation_in_a_container_submodel_is_too_large() {
     }
 }
 
+/// `conv_head.nam`, whose one array has a 4-tap head, with `head_dilation` set on it.
+fn conv_head_with_head_dilation(head_dilation: Value) -> Value {
+    let mut file = fixture("conv_head.nam");
+    file["config"]["layers"][0]["head"]["head_dilation"] = head_dilation;
+    file
+}
+
+#[test]
+fn an_oversized_head_dilation_is_too_large() {
+    // `head_dilation` spaces out the taps of an array's head as `dilations` does a
+    // layer's, and the weight count pins it down no better. The same three sizes:
+    // two that overflow, one that would only allocate terabytes.
+    for shift in [63, 62, 40] {
+        let model = parse(&conv_head_with_head_dilation(json!(1_u64 << shift)));
+        assert_too_large(&model, &format!("head_dilation 2^{shift}"));
+        assert!(
+            matches!(WaveNet::new(&model), Err(Error::ConfigTooLarge)),
+            "head_dilation 2^{shift}: WaveNet::new"
+        );
+    }
+}
+
+#[test]
+fn a_head_dilation_that_is_not_a_positive_integer_does_not_parse() {
+    // NAM Core checks none of this. It runs a 0, with every tap of the head on the
+    // current sample, and it reads outside its buffer on a negative one. Here the
+    // parser refuses both, as it refuses a 0 in `dilations`.
+    for bad in [json!(0), json!(-1), json!(2.5), json!(null), json!("3")] {
+        let file = conv_head_with_head_dilation(bad.clone());
+        assert!(
+            matches!(
+                NamModel::from_json_str(&file.to_string()),
+                Err(Error::Json(_))
+            ),
+            "head_dilation {bad}"
+        );
+    }
+}
+
 /// A one-layer, one-channel WaveNet (7 weights) with a post-stack head on top.
 fn tiny_with_post_stack_head(head: Value, weights: usize) -> NamModel {
     parse(&json!({

@@ -876,6 +876,13 @@ pub struct LayerArrayConfig {
     pub head_size: usize,
     /// Head rechannel kernel size (1 for A1; e.g. 16 for A2 conv heads).
     pub head_kernel_size: usize,
+    /// Head rechannel dilation: how many samples apart its taps are, so that the
+    /// head reaches back `(head_kernel_size - 1) * head_dilation` samples. It is
+    /// the `head_dilation` key of the file's nested `head` block, as NAM Core
+    /// v0.6.0 reads it, and `1` when the key is absent or the array has no such
+    /// block (the A1 `head_size` / `head_bias` form). A parsed config never holds
+    /// `0`: the parser refuses it.
+    pub head_dilation: usize,
     /// Whether the head rechannel has a bias.
     pub head_bias: bool,
     /// Residual 1×1 config.
@@ -1012,7 +1019,7 @@ impl RawLayerArrayConfig {
             None => vec![default_sigmoid(); n],
         };
 
-        let (head_size, head_kernel_size, head_bias) = match &self.head {
+        let (head_size, head_kernel_size, head_dilation, head_bias) = match &self.head {
             Some(h) if !h.is_null() => {
                 let out = h
                     .get("out_channels")
@@ -1027,13 +1034,23 @@ impl RawLayerArrayConfig {
                 // every real exporter writes — so a hand-edited file missing it still
                 // loads with the NAMCore-default behavior rather than erroring.
                 let bias = h.get("bias").and_then(|x| x.as_bool()).unwrap_or(true);
-                (out, k, bias)
+                // Optional, and 1 when absent, as in NAM Core v0.6.0
+                // (`wavenet/model.cpp`). A key that is there has to hold a count of
+                // samples: NAM Core throws on a null or a string, and this errors.
+                let dilation = match h.get("head_dilation") {
+                    None => 1,
+                    Some(d) => d
+                        .as_u64()
+                        .and_then(|d| usize::try_from(d).ok())
+                        .ok_or("layer-array head_dilation must be a positive integer")?,
+                };
+                (out, k, dilation, bias)
             }
             _ => {
                 let hs = self
                     .head_size
                     .ok_or("layer-array missing head_size (and no head object)")?;
-                (hs, 1, self.head_bias.unwrap_or(false))
+                (hs, 1, 1, self.head_bias.unwrap_or(false))
             }
         };
 
@@ -1044,6 +1061,13 @@ impl RawLayerArrayConfig {
         // (`wavenet/model.cpp`); mirror that here as a clean `Err`, not a panic.
         if head_kernel_size == 0 {
             return Err("layer-array head_kernel_size must be >= 1".into());
+        }
+        // NAM Core does not check `head_dilation`. It runs a 0, with every tap of the
+        // head reading the current sample, and it reads outside its buffer on a
+        // negative one. Neither is a head any exporter writes, so a 0 is refused
+        // here, as a 0 in `dilations` is below. (A negative one never parses.)
+        if head_dilation == 0 {
+            return Err("layer-array head_dilation must be a positive integer".into());
         }
         if self.channels == 0 {
             return Err("layer-array channels must be >= 1".into());
@@ -1113,6 +1137,7 @@ impl RawLayerArrayConfig {
             groups_input_mixin,
             head_size,
             head_kernel_size,
+            head_dilation,
             head_bias,
             layer1x1,
             head1x1,
@@ -1211,6 +1236,7 @@ mod layer_array_normalize_tests {
         assert_eq!(la.gating_modes, vec![GatingMode::None; 3]);
         assert_eq!(la.head_size, 1);
         assert_eq!(la.head_kernel_size, 1);
+        assert_eq!(la.head_dilation, 1);
         assert!(!la.head_bias);
         assert!(la.layer1x1.active);
         assert!(!la.head1x1.active);
@@ -1248,10 +1274,38 @@ mod layer_array_normalize_tests {
         assert_eq!(la.gating_modes, vec![GatingMode::None; 3]);
         assert_eq!(la.head_size, 1);
         assert_eq!(la.head_kernel_size, 16);
+        assert_eq!(la.head_dilation, 1);
         assert!(la.head_bias);
         assert_eq!(la.bottleneck, 3);
         assert_eq!(la.activations.len(), 3);
         assert!(!la.conv_pre_film.active);
+    }
+
+    /// The two nested-head configs of NAM Core's own parser test
+    /// (`tools/test/test_wavenet/test_layer_head_config.cpp`, v0.6.0), which asserts
+    /// `head_dilation == 1` for the first and `== 3` for the second.
+    #[test]
+    fn nested_head_dilation_is_parsed_and_defaults_to_one() {
+        let nested_head = |head: serde_json::Value| {
+            norm(serde_json::json!({
+                "input_size": 1, "condition_size": 1, "head": head, "channels": 2,
+                "kernel_size": 1, "dilations": [1], "activation": "ReLU"
+            }))
+        };
+
+        let absent = nested_head(serde_json::json!({
+            "out_channels": 1, "kernel_size": 3, "bias": true
+        }));
+        assert_eq!(absent.head_kernel_size, 3);
+        assert_eq!(absent.head_dilation, 1);
+
+        let three = nested_head(serde_json::json!({
+            "out_channels": 1, "kernel_size": 3, "head_dilation": 3, "bias": true
+        }));
+        assert_eq!(three.head_size, 1);
+        assert_eq!(three.head_kernel_size, 3);
+        assert_eq!(three.head_dilation, 3);
+        assert!(three.head_bias);
     }
 
     #[test]
@@ -1361,6 +1415,30 @@ mod layer_array_normalize_tests {
             });
         });
         assert!(raw.normalize().is_err());
+    }
+
+    /// The baseline array with a nested 3-tap head carrying `head_dilation`.
+    fn raw_with_head_dilation(head_dilation: serde_json::Value) -> RawLayerArrayConfig {
+        raw_layer_array(|v| {
+            v.as_object_mut().unwrap().remove("head_size");
+            v["head"] = serde_json::json!({
+                "out_channels": 1, "kernel_size": 3, "head_dilation": head_dilation,
+                "bias": false
+            });
+        })
+    }
+
+    #[test]
+    fn head_dilation_that_is_not_a_positive_integer_is_an_error() {
+        use serde_json::json;
+        // Guard: the helper's form is valid for a value that should pass.
+        let ok = raw_with_head_dilation(json!(2)).normalize().unwrap();
+        assert_eq!(ok.head_dilation, 2);
+
+        for bad in [json!(0), json!(-1), json!(1.5), json!(null), json!("3")] {
+            let raw = raw_with_head_dilation(bad.clone());
+            assert!(raw.normalize().is_err(), "head_dilation {bad} must error");
+        }
     }
 }
 

@@ -54,6 +54,25 @@ fn conv_head_process_buffer_does_not_allocate() {
 }
 
 #[test]
+fn dilated_head_process_buffer_does_not_allocate() {
+    // A per-array head with `head_dilation > 1` keeps a longer history than the
+    // same head undilated (its taps are further apart), in the same pre-allocated
+    // `Conv1d` buffer. `process_buffer` must stay alloc-free with it.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/a2_head_dilation.nam");
+    let json = std::fs::read_to_string(path).expect("a2_head_dilation.nam");
+    let model = NamModel::from_json_str(&json).expect("parse model");
+    let mut wn = WaveNet::new(&model).expect("build WaveNet");
+    // Longer than MAX_BLOCK (1024) so the multi-chunk loop runs under the guard.
+    let mut buffer = vec![0.0_f32; 2100];
+
+    wn.process_buffer(&mut buffer); // warm up off-guard
+    assert_no_alloc(|| {
+        wn.process_buffer(&mut buffer);
+    });
+}
+
+#[test]
 fn post_stack_head_process_buffer_does_not_allocate() {
     // The post-stack head (an `activation -> Conv1d` chain after the arrays) runs on
     // the hot path. Its convs and the `head_scale` scaling scratch are pre-allocated
@@ -181,9 +200,11 @@ fn slimmable_process_and_select_do_not_allocate() {
     });
 }
 
-/// A WaveNet with a nested condition_dsp, a WaveNet conditioned by an LSTM, an LSTM,
-/// and a container (an LSTM and two WaveNets): every shape state can take.
-const STATEFUL_FIXTURES: [&str; 4] = [
+/// A WaveNet with a dilated head, a WaveNet with a nested condition_dsp, a WaveNet
+/// conditioned by an LSTM, an LSTM, and a container (an LSTM and two WaveNets): every
+/// shape state can take.
+const STATEFUL_FIXTURES: [&str; 5] = [
+    "a2_head_dilation.nam",
     "wavenet_condition_dsp.nam",
     "condition_dsp_lstm.nam",
     "reference_lstm.nam",

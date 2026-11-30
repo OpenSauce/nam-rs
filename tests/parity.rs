@@ -324,6 +324,8 @@ fn a2_synthetic_fixtures_match_namcore_oracle() {
         // `layer1x1_post_film` outside BLENDED: applied since NAMCore v0.6.0 (#65).
         "layer1x1_film_none",
         "layer1x1_film_gated",
+        // `head_dilation` on a multi-tap head, which NAM Core v0.6.0 reads (#38).
+        "head_dilation",
     ] {
         let model_file = format!("a2_{name}.nam");
         let in_file = format!("input_a2_{name}.json");

@@ -291,6 +291,10 @@ mod tests {
 
     /// A structurally valid config whose dimensions overflow `usize` must return
     /// `ConfigTooLarge`, not panic (debug) or wrap to a wrong count (release).
+    ///
+    /// The planted `2^32` does not fit a 32-bit `usize`; there the parser refuses it
+    /// first, so the test is for 64-bit targets only.
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn absurd_dimensions_error_instead_of_overflowing() {
         let json = TINY_LSTM.replace("\"hidden_size\": 1", "\"hidden_size\": 4294967296");

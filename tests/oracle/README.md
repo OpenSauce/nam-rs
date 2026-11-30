@@ -82,3 +82,14 @@ machine, and how large such a difference would be has not been measured. So when
 regenerated file differs, compare the values numerically before deciding what it means.
 A difference confined to the last digit or two is toolchain noise, and the committed
 file can stay as it is. Anything larger needs explaining before it is committed.
+
+A new tag can also move the range of `.nam` file versions NAM Core loads, which nam-rs
+mirrors. With the binary rebuilt, run
+
+    cargo test --test parser nam_core_gives_the_same_verdict_on_every_version
+
+It puts every version in the tables in `tests/parser.rs` through the oracle and through
+nam-rs, as the file's own version and as a nested model's. If it fails, the range has
+moved: update the two constants in `src/model.rs`, the tables, the message on
+`Error::UnsupportedVersion` and the "File versions" section of the crate doc together.
+The test skips when the binary is not built, so CI never runs it.

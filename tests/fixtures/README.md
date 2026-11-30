@@ -103,7 +103,7 @@ They are not regenerated.
 input and per-submodel expected outputs are oracled by the NAMCore binary:
 
 ```bash
-bash tests/oracle/build.sh          # build the oracle binary once
+bash tests/oracle/build.sh          # build the oracle; re-run when oracle.cpp or the submodule changes
 python3 tests/fixtures/make_namcore_a2_fixture.py
 ```
 
@@ -118,7 +118,7 @@ v0.6.0 oracle reproduced every one of those files byte for byte, as it did
 they must be generated with a v0.6.0 or later oracle:
 
 ```bash
-bash tests/oracle/build.sh          # build the oracle binary once
+bash tests/oracle/build.sh          # build the oracle; re-run when oracle.cpp or the submodule changes
 python3 tests/fixtures/make_a2_synthetic_fixtures.py
 ```
 
@@ -136,6 +136,11 @@ computed. It used to write the stream default of 6, which rounded every value by
 half a unit in the sixth digit (5e-7 for outputs just under 1, more for louder ones) and
 spent that much of the 1e-5 budget on rounding alone.
 
+A binary built before that change still writes 6 digits, and `tests/oracle/build/` is
+gitignored, so re-run `bash tests/oracle/build.sh` whenever `tests/oracle/oracle.cpp` or
+the NAMCore submodule changes. The generators refuse an oracle binary that is older than
+its sources and say to rebuild (see `tests/oracle/README.md`).
+
 The oracle-derived files are the ones written by `make_a2_synthetic_fixtures.py`,
 `make_conv_head_fixture.py`, `make_condition_dsp.py`, `make_condition_dsp_multi.py`,
 `make_post_stack_head.py`, `make_namcore_a2_fixture.py` and `make_prewarm_fixtures.py`.
@@ -143,6 +148,13 @@ Re-running all seven regenerates every one of them and should leave the `.nam`,
 `input_*.json` and `prewarm_samples.json` files unchanged. The `expected_output*.json`
 and `expected_slim_*.json` files come from torch (`gen_fixtures.py`,
 `make_slim_fixtures.py`) and are not touched by the oracle.
+
+Nine digits record every bit of each f32, so a different compiler, math library or CPU
+could plausibly change a regenerated file in its last digit or two with no change in
+NAMCore. That has not been observed (these files have only been generated on one
+machine); `tests/oracle/README.md`, "Updating the pin", says what to do if it happens.
+
+### The torch generator (`gen_fixtures.py`)
 
 `gen_fixtures.py [model] [out_prefix] [samples]` generates a deterministic test
 signal (fixed seed: noise burst + two sweeps, past the model's receptive field),

@@ -88,8 +88,9 @@ size of the difference between the two methods.
 
 Every Linear file carries a `sample_rate`: NAM Core resamples a response when it is
 reset at another rate than the file's, and refuses a reset at an unknown one, so the
-oracle needs the rate to run at: without one the harness aborts. nam-rs loads such a
-file at the 48 kHz default.
+oracle needs the rate to run at. The harness resets a model at the rate its file gives,
+which is unknown (-1) for a file that gives none, and the reset throws. NAM Core itself
+loads such a file, as nam-rs does.
 
 ## LSTM fixtures
 

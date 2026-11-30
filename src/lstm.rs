@@ -202,8 +202,8 @@ impl Lstm {
     ///
     /// **A file that states no rate** is where this crate knowingly departs from NAM
     /// Core. A file with no `sample_rate` counts as 48 kHz here, as it does
-    /// everywhere else in this crate, and so does one that states `-1`, NAM Core's
-    /// value for a rate it does not know. The answer for both is `24000`.
+    /// everywhere else in this crate. For this count, so does one that states `-1`,
+    /// NAM Core's value for a rate it does not know. The answer for both is `24000`.
     ///
     /// NAM Core's `GetPrewarmSamples()` is `1` for such a file, and because it pushes
     /// silence a whole buffer at a time, what the model gets is one buffer of the
@@ -212,13 +212,16 @@ impl Lstm {
     /// the way there if not. No fixed count can follow that, and a model built here
     /// is never told a buffer size. The half second gives the state NAM Core itself
     /// reaches with a long buffer, so the two match from the first sample there and
-    /// differ, over the opening samples, where NAM Core has not settled.
+    /// differ, over the opening samples, where NAM Core has not settled. The NAM
+    /// plugin resets its models with a fixed buffer of 2048 samples, not the host's
+    /// block size.
     ///
     /// It shows only on a file whose stored initial state is not already settled,
     /// and the trainer exports a settled one. To reproduce NAM Core at a given
     /// buffer size, build with
     /// [`Model::from_nam_without_prewarm`](crate::Model::from_nam_without_prewarm)
-    /// and push one buffer of silence.
+    /// and push one buffer of silence. NAM Core's LSTM keeps its state across a
+    /// `Reset`, so to follow a later one push another buffer without resetting.
     ///
     /// The result is always at least `1` and never more than half a second at
     /// 768 kHz, so a nonsensical sample rate in a file cannot make

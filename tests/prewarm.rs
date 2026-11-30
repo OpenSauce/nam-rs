@@ -348,7 +348,7 @@ fn from_nam_lstm_stating_no_sample_rate_matches_a_settled_namcore_from_sample_ze
 }
 
 /// The same file where NAM Core has not settled: reset with a 64-sample buffer, as a
-/// host running at that buffer size resets it.
+/// host that resets it with a buffer that short would. (The NAM plugin resets with 2048.)
 /// (`expected_lstm_unsettled_no_rate_buffer_64.json` is the oracle on the first 64
 /// samples of the input, and the harness resets with the length of its input.)
 ///

@@ -54,7 +54,8 @@ of the input decides how much silence NAMCore pushed:
   settled here, and its output is the same, value for value, as for the file that
   states 48 kHz. `main` checks that. nam-rs matches it from the first sample.
 * `expected_lstm_unsettled_no_rate_buffer_64.json` is the first 64 samples of the same
-  input, so a 64-sample buffer, as a host running at that buffer size would give.
+  input, so a 64-sample buffer: a short-buffer NAM Core run that shows the dependence.
+  The NAM plugin itself resets with 2048 samples.
   NAMCore starts 0.35 away from its own settled output. nam-rs differs from it by
   that much; `Model::from_nam_without_prewarm` followed by 64 samples of silence
   reproduces it.

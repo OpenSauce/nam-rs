@@ -53,8 +53,12 @@
 //! submodel to carry on from wherever it last left off. [`Model::from_nam`] and
 //! [`Model::reset`] settle every submodel, so the first switch to each one lands on a
 //! settled model.
-//! Switching allocates nothing and takes no locks, so it is safe to call from the
-//! audio thread.
+//! NAM Core instead resets a submodel as it switches to it.
+//! [`Slimmable::select_and_reset`] and [`Slimmable::set_slim_size_and_reset`] opt in
+//! to that: the incoming submodel starts from its settled state on every switch, not
+//! only the first.
+//! Switching allocates nothing and takes no locks either way, so it is safe to call
+//! from the audio thread.
 //!
 //! ```no_run
 //! # use nam_rs::{Model, NamModel};
@@ -69,6 +73,15 @@
 //!
 //!     // Or address a submodel by index; out of range clamps to the last one.
 //!     slim.select(0);
+//!
+//!     // The same, but the submodel is reset before it takes over, as NAM Core
+//!     // does, instead of resuming from the state it was last left in.
+//!     slim.select_and_reset(1);
+//!     slim.set_slim_size_and_reset(0.5);
+//!
+//!     // The dial values where the active submodel changes, for snapping a control
+//!     // to the submodel boundaries: one fewer than there are submodels.
+//!     assert_eq!(slim.size_breakpoints().len(), slim.len() - 1);
 //! }
 //! # Ok::<(), nam_rs::Error>(())
 //! ```

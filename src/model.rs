@@ -1042,7 +1042,7 @@ impl RawLayerArrayConfig {
                     Some(d) => d
                         .as_u64()
                         .and_then(|d| usize::try_from(d).ok())
-                        .ok_or("layer head head_dilation must be a non-negative integer")?,
+                        .ok_or("layer-array head_dilation must be a positive integer")?,
                 };
                 (out, k, dilation, bias)
             }
@@ -1067,7 +1067,7 @@ impl RawLayerArrayConfig {
         // negative one. Neither is a head any exporter writes, so a 0 is refused
         // here, as a 0 in `dilations` is below. (A negative one never parses.)
         if head_dilation == 0 {
-            return Err("layer-array head_dilation must be >= 1".into());
+            return Err("layer-array head_dilation must be a positive integer".into());
         }
         if self.channels == 0 {
             return Err("layer-array channels must be >= 1".into());

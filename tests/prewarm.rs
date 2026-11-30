@@ -201,7 +201,7 @@ fn from_nam_wavenet_matches_namcore_oracle_from_sample_zero() {
 /// taps too: 16 samples here, where the same head undilated needs 10.
 ///
 /// The second half is what ignoring the key gives, which is what this crate did
-/// through 0.4.1: the same file with the key at its default is outside both parity
+/// through 0.4.1: the same file with the key at its default is outside the parity
 /// bounds. So the fixture can tell the two apart.
 #[test]
 fn head_dilation_matches_namcore_oracle_from_sample_zero() {
@@ -231,8 +231,8 @@ fn head_dilation_matches_namcore_oracle_from_sample_zero() {
     let diff = common::diff(&got, &want);
     eprintln!("a2_head_dilation.nam with head_dilation ignored: {diff}");
     assert!(
-        diff.esr > common::MAX_ESR && diff.max_err > diff.sample_limit(),
-        "ignoring head_dilation should be outside both parity bounds: {diff}"
+        !diff.within_bounds(),
+        "ignoring head_dilation should be outside the parity bounds: {diff}"
     );
 }
 

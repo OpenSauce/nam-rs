@@ -127,7 +127,9 @@
 //! refused here all the same, because a zero width leaves a size in the file that
 //! nothing bounds, and their output is silence or a constant: an LSTM with
 //! `hidden_size` 0, an active `head1x1` with no output channels, and a post-stack head
-//! of two or more convolutions with no hidden channels.
+//! of two or more convolutions with no hidden channels. A dilation of 0 is refused as
+//! well, in a layer's `dilations` or as a head's `head_dilation`: NAM Core runs it,
+//! with every tap of that convolution reading the current sample.
 //!
 //! So is a file that describes a model far larger than any real one. A WaveNet whose
 //! dilations add up to an enormous receptive field, for instance, fails with

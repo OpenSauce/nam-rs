@@ -23,7 +23,7 @@ thiserror = "2"
 # Used by tests/rt_safety.rs to prove the hot path performs no heap allocations.
 assert_no_alloc = "1.1"
 # Used by benches/process_buffer.rs for CPU-per-sample measurement.
-criterion = "0.5"
+criterion = "0.8"
 
 [[bench]]
 name = "process_buffer"

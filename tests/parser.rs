@@ -887,6 +887,37 @@ fn from_slice_rejects_invalid_utf8_as_a_json_error() {
     }
 }
 
+/// `MINIMAL_WAVENET` with an extra top-level key the parser ignores, whose string
+/// value is a lone `0xFF`.
+fn wavenet_with_invalid_utf8_in_an_ignored_field() -> Vec<u8> {
+    let json = MINIMAL_WAVENET.replacen('{', r#"{ "not_a_nam_key": "X","#, 1);
+    let at = json.find("\"X\"").expect("placeholder") + 1;
+    let mut bytes = json.into_bytes();
+    bytes[at] = 0xFF;
+    bytes
+}
+
+#[test]
+fn invalid_utf8_in_an_ignored_field_is_still_a_json_error() {
+    // A typed parse skips the values of fields it does not know without checking
+    // them, so this is the case a loader could let through. The same document with
+    // a valid value loads, so it is the bad byte that is rejected.
+    let valid = MINIMAL_WAVENET.replacen('{', r#"{ "not_a_nam_key": "X","#, 1);
+    NamModel::from_slice(valid.as_bytes()).expect("an unknown key is ignored");
+
+    let bytes = wavenet_with_invalid_utf8_in_an_ignored_field();
+    assert!(std::str::from_utf8(&bytes).is_err());
+    let err = NamModel::from_slice(&bytes).unwrap_err();
+    assert!(
+        matches!(err, Error::Json(_)),
+        "expected Error::Json, got {err:?}"
+    );
+    assert_eq!(
+        outcome(NamModel::from_reader(bytes.as_slice())),
+        outcome(NamModel::from_slice(&bytes)),
+    );
+}
+
 #[test]
 fn from_reader_rejects_invalid_utf8_exactly_as_from_slice_does() {
     let bytes = wavenet_with_invalid_utf8_in_a_string();

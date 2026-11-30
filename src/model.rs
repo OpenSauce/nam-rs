@@ -475,8 +475,13 @@ impl NamModel {
     /// here and none calls `serde_json` itself, so they cannot drift apart in what
     /// they accept or how they fail.
     ///
-    /// Bytes are the common denominator: `serde_json` validates UTF-8 as it parses,
-    /// so a byte caller needs no `String` and a `&str` caller converts for free.
+    /// Bytes are the common denominator: a byte caller needs no `String` and a
+    /// `&str` caller converts for free.
+    ///
+    /// Input that is not UTF-8 is [`Error::Json`], and it is the `Value` pass below
+    /// that guarantees it: that pass reads every string in the document. The typed
+    /// parse alone would not, because `serde_json` skips the string values of fields
+    /// it ignores without validating them.
     fn parse(json: &[u8]) -> Result<Self, Error> {
         // Name an unknown architecture before the typed parse gets to it: from
         // there it could only surface as an opaque `Error::Json`.

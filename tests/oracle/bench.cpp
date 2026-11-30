@@ -1,12 +1,12 @@
 // tests/oracle/bench.cpp
-// Times NAMCore's DSP::process the way examples/bench_compare.rs times nam-rs:
+// Times NAM Core's DSP::process the way examples/bench_compare.rs times nam-rs:
 // same signal, same warm-up, same block loop, one steady_clock pair per block.
 //
 //   nam_bench_<variant> <model.nam> <block> <samples> <out.f32> [--fast-tanh]
 //   nam_bench_<variant> --signal <samples> <out.f32>
 //
 // Prints "median_us p99_us mean_us" per sample and writes the timed output as
-// little-endian f32. The timer is at NAMCore's public API, which takes double
+// little-endian f32. The timer is at NAM Core's public API, which takes double
 // (NAM_SAMPLE) and runs float inside, so it includes that conversion each way.
 // Reset(rate, block) prewarms in chunks of `block`; nam-rs prewarms once at load.
 // --signal writes the input, so bench.sh can check both sides feed the same one.

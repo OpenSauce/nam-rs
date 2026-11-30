@@ -1,4 +1,4 @@
-//! Times `Model::process_buffer` the way `tests/oracle/bench.cpp` times NAMCore's
+//! Times `Model::process_buffer` the way `tests/oracle/bench.cpp` times NAM Core's
 //! `DSP::process`: same signal, same warm-up, same block loop, one `Instant` pair per
 //! block. `tests/oracle/bench.sh` builds both and runs the whole comparison matrix.
 //!
@@ -10,7 +10,7 @@
 //!
 //! `run` prints `median_us p99_us mean_us` per sample and writes the timed output as
 //! little-endian f32. The timer covers the block's copy in and out of the long
-//! signal, as the C++ timer covers NAMCore reading and writing it. `compare` prints
+//! signal, as the C++ timer covers NAM Core reading and writing it. `compare` prints
 //! `max_err esr pass` against the parity bounds of `tests/common` (`pass` is 1 or 0).
 //! `signal` writes the input, so `bench.sh` can check both sides feed the same one.
 
@@ -47,8 +47,8 @@ fn read(path: &str) -> Vec<f32> {
 
 fn run(path: &str, block: usize, samples: usize, out: &str) {
     assert!(
-        block > 0 && WARMUP % block == 0 && samples % block == 0,
-        "block must divide {WARMUP} and the sample count"
+        block > 0 && samples > 0 && WARMUP % block == 0 && samples % block == 0,
+        "block must divide {WARMUP}, and the sample count must be a positive multiple of it"
     );
     let nam = NamModel::from_file(path).expect("load model");
     let mut model = Model::from_nam(&nam).expect("build model");

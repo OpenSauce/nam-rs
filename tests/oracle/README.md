@@ -74,16 +74,18 @@ shell cannot change what a generator writes.
 
     ./tests/oracle/bench.sh      # -> markdown table, also tests/oracle/build/bench/results.md
 
-Needs the submodule as in Build, CMake and a C++20 compiler. If `git submodule update`
-cannot fetch the pinned commit, fetch it by hash inside the submodule
-(`git fetch origin <sha> && git checkout <sha>`).
+Linux; untested elsewhere. Needs the submodule as in Build, CMake and a C++20
+compiler. If `git submodule update` cannot fetch the pinned commit, fetch it by hash
+inside the submodule (`git fetch origin <sha> && git checkout <sha>`).
 
 It builds `examples/bench_compare.rs` and `bench.cpp` (the `nam_bench_*` targets, not
 built by `build.sh`), with and without native CPU flags, and runs the reference WaveNet,
-LSTM and A2 models at blocks of 64 to 512 on one pinned core. NAMCore runs exact
-(generic WaveNet, `std::tanh`), with fast tanh, with `NAM_ENABLE_A2_FAST`, and with both.
-It reports µs/sample (median / p99) and each engine's difference from the exact build,
-and fails if the portable nam-rs build leaves the parity bounds of `tests/common`.
+LSTM and A2 models at blocks of 64 to 512 on one pinned core. NAM Core runs exact
+(generic WaveNet, `std::tanh`), with fast tanh, with `NAM_ENABLE_A2_FAST`, and with both;
+a switch that does nothing on a model prints n/a. It reports µs/sample (median / p99)
+and each engine's difference from the exact build over the timed part after the
+warm-up, and fails if the portable nam-rs build leaves the parity bounds of
+`tests/common`.
 A full run takes a few minutes.
 
 - `NAM_BENCH_SAMPLES`: timed samples per run, a multiple of 512 (default 524288).

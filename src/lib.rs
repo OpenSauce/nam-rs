@@ -243,9 +243,9 @@
 //! NAM Core runs a chain for the first part only, rounded up to a whole buffer of the
 //! size the host reset it with, so whether its chain starts settled depends on the
 //! host. The reference a chain is held to here is the settled one: NAM Core reset
-//! with a buffer at least `prewarm_samples()` long, which is also what the Python
-//! trainer's forward pass gives, since it pads the chain as a whole by its receptive
-//! field. A host with a shorter buffer starts with part of the first child's startup
+//! with a buffer long enough to settle the chain (one of `prewarm_samples()` always
+//! is), which is also what the Python trainer's forward pass gives, since it pads
+//! the chain as a whole by its receptive field. A host with a shorter buffer starts with part of the first child's startup
 //! transient still in the later children's histories. The NAM plugin is one: it
 //! resets a model with 2048 samples. For NAM's standard WaveNet followed by a
 //! 6000-tap impulse response, NAM Core reset that way is up to `4.4e-3` away from the

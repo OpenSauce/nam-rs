@@ -122,12 +122,13 @@ const MAX_SETTLE_SAMPLES: usize = 1 << 20;
 ///
 /// The reference this crate matches from the first sample is the settled chain:
 ///
-/// - NAM Core reset with a buffer at least as long as the chain's
-///   `prewarm_samples()`.
+/// - NAM Core reset with a buffer long enough to settle the chain. Any buffer as
+///   long as the chain's `prewarm_samples()` is, and a shorter one can be: that
+///   length is a safe upper bound, not the least that will do.
 /// - The Python trainer's forward pass, which pads the chain as a whole with its
-///   receptive field of silence. Run on the fixtures of this crate, the trainer's
-///   `main` branch agrees with NAM Core's settled output and not with the output
-///   below.
+///   receptive field of silence. In a one-off run on a fixture of this crate, when
+///   Sequential was added, the trainer's `main` branch agreed with NAM Core's
+///   settled output and not with the output below.
 ///
 /// A NAM Core host that resets with a shorter buffer starts with part of the first
 /// child's startup transient still in the later children's histories, and differs

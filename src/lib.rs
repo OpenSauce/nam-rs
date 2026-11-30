@@ -117,7 +117,12 @@
 //! channels, grouped convolutions whose channel counts are not divisible by the group
 //! count, a layer with no `layer1x1` whose bottleneck is not as wide as its channels,
 //! a container with no submodels, one whose `max_value`s do not ascend to at least
-//! 1.0, or one with a submodel at another sample rate, and similar.
+//! 1.0, or one with a submodel at another sample rate, and similar. Most of these NAM
+//! Core refuses too, or runs only through undefined behaviour. Three it does run are
+//! refused here all the same, because a zero width leaves a size in the file that
+//! nothing bounds, and their output is silence or a constant: an LSTM with
+//! `hidden_size` 0, an active `head1x1` with no output channels, and a post-stack head
+//! of two or more convolutions with no hidden channels.
 //!
 //! So is a file that describes a model far larger than any real one. A WaveNet whose
 //! dilations add up to an enormous receptive field, for instance, fails with

@@ -765,6 +765,12 @@ fn check_unsupported_features(cfg: &WaveNetConfig) -> Result<(), Error> {
 ///   pairing ("Do not use post-head 1x1 FiLM if there is no head 1x1"). Here the
 ///   FiLM's weights would be counted against a `head1x1.out_channels` that the
 ///   inactive 1×1 never applies, and the layer would then size the FiLM differently.
+/// - **An array narrower or wider than the head output before it.** NAMCore requires
+///   each later array's `channels` to equal the previous array's `head_size`. The
+///   check that the head sums line up is in [`WaveNet::new`] and compares against
+///   the width the head accumulates at (the bottleneck, or the head 1×1's output),
+///   so with a bottleneck narrower than `channels` a file could pass that and still
+///   be one NAMCore refuses.
 /// - **A layer with no layer 1×1.** The bottleneck's output is then the residual as
 ///   it stands, so NAMCore requires `bottleneck == channels`, and refuses a
 ///   `layer1x1_post_film`, which would have nothing to condition. This crate used to
@@ -800,6 +806,17 @@ fn check_wiring(cfg: &WaveNetConfig) -> Result<(), Error> {
                 "input_size of layer-array {i} ({}) != {source} ({fed})",
                 la.input_size
             )));
+        }
+        if i > 0 {
+            let head_size = cfg.layers[i - 1].head_size;
+            if la.channels != head_size {
+                return Err(Error::UnsupportedFeature(format!(
+                    "channels of layer-array {i} ({}) != head_size of layer-array {} \
+                     ({head_size})",
+                    la.channels,
+                    i - 1
+                )));
+            }
         }
         fed = la.channels;
     }

@@ -478,6 +478,40 @@ fn a_film_on_a_layer1x1_that_is_not_there_is_an_error() {
     loads_and_runs(&model, "layer1x1_post_film on an active layer1x1");
 }
 
+#[test]
+fn an_array_must_be_as_wide_as_the_head_output_before_it() {
+    // NAM Core: "channels of layer 1 doesn't match head_size of preceding layer".
+    // The second array here takes the first one's two-wide head output into a
+    // two-wide bottleneck, so the head sums line up and this crate ran it; NAM Core
+    // compares against `channels` (4) and refuses.
+    let second = |channels: u64, bottleneck: u64| {
+        json!({
+            "input_size": 2, "condition_size": 1, "channels": channels,
+            "bottleneck": bottleneck, "layer1x1": {"active": true, "groups": 1},
+            "kernel_size": 2, "dilations": [1], "activation": "Tanh",
+            "head": {"out_channels": 1, "kernel_size": 1, "bias": false}
+        })
+    };
+    let first = json!({
+        "input_size": 1, "condition_size": 1, "channels": 2,
+        "kernel_size": 2, "dilations": [1], "activation": "Tanh",
+        "head": {"out_channels": 2, "kernel_size": 1, "bias": false}
+    });
+    let file = |second: Value| {
+        json!({
+            "version": "0.7.0",
+            "architecture": "WaveNet",
+            "config": { "layers": [first.clone(), second], "head": null, "head_scale": 1.0 },
+            "weights": []
+        })
+    };
+    let model = with_the_weights_it_asks_for(file(second(4, 2)));
+    assert_unsupported(&model, "channels 4 after a head_size of 2");
+
+    let model = with_the_weights_it_asks_for(file(second(2, 2)));
+    loads_and_runs(&model, "channels 2 after a head_size of 2");
+}
+
 /// `slimmable_container.nam` (max_values 0.33, 0.66, 1.0) with other thresholds.
 fn container_with_max_values(max_values: [f64; 3]) -> NamModel {
     let mut file = fixture("slimmable_container.nam");

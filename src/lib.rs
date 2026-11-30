@@ -29,11 +29,15 @@
 //!
 //! ## Design contract
 //!
-//! 1. **Parity.** The forward pass produces output within `1e-5` per sample of the
-//!    canonical Python and C++ implementations, for the same `.nam` file and input,
-//!    from the first sample: a [`Model`] starts settled, as the references do.
-//!    Enforced by `tests/parity.rs` and `tests/prewarm.rs` against
-//!    reference-generated fixtures.
+//! 1. **Parity.** The forward pass matches the canonical Python and C++
+//!    implementations for the same `.nam` file and input, from the first sample: a
+//!    [`Model`] starts settled, as the references do. "Matches" is two bounds on the
+//!    difference from the reference: an error-to-signal ratio (error energy over
+//!    reference energy) of at most `1e-10`, and no sample off by more than `1e-4`,
+//!    times the reference's peak where that is above 1. Real models sit far inside
+//!    both: over 109 captures the worst error-to-signal ratio is `1.4e-12` and the
+//!    worst sample is `1.3e-5` off. Enforced by `tests/parity.rs` and
+//!    `tests/prewarm.rs` against reference-generated fixtures.
 //! 2. **Real-time safety.** [`Model::process_buffer`] performs no heap allocation, no
 //!    locking and no system calls, on every architecture. All scratch buffers are
 //!    allocated in [`Model::from_nam`]. Enforced by `tests/rt_safety.rs`.

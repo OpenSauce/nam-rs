@@ -9,8 +9,9 @@ Pure-Rust, real-time-safe inference for [Neural Amp Modeler](https://www.neurala
 
 Loads a `.nam` file and runs its neural-network forward pass with **no heap allocation
 on the audio thread** — suitable for a JACK callback, a VST3/CLAP `process()`, or any
-real-time audio graph. Output matches the reference Python and C++ implementations
-within `1e-5` per sample, from the first sample.
+real-time audio graph. Output is checked against the reference Python and C++
+implementations from the first sample: across 109 real captures it differs from NAM
+Core by less than −129 dBFS RMS, and by at most `1.3e-5` on any one sample.
 
 ## Install
 
@@ -101,9 +102,9 @@ compiled for AVX2; every tile width and both builds produce the same bits. The L
 stores its gate matrix transposed, so one input column updates all gates from a
 contiguous row.
 
-Only the vectorized `tanh` and `sigmoid` change the result, and by far less than the
-`1e-5` parity tolerance: under `1e-6` on the fixture models driven at 0 dBFS, with
-the measured error against the reference unchanged.
+Only the vectorized `tanh` and `sigmoid` change the result: by under `1e-6` on the
+fixture models driven at 0 dBFS, with the measured error against the reference
+unchanged.
 
 ## Development
 

@@ -16,7 +16,8 @@ to clone AudioDSPTools' private copy of Eigen, which the harness does not use.
 
 Requires CMake >= 3.10 and a C++20 compiler. The generic WaveNet path is used
 (the a2_fast specialization is intentionally off) so the oracle matches the
-engine nam-rs ports.
+engine nam-rs ports. `bench.sh`, which times nam-rs against NAMCore, also builds
+NAMCore with `NAM_ENABLE_A2_FAST` and fast tanh; the oracle never uses them.
 
 Run `build.sh` again whenever `oracle.cpp`, `CMakeLists.txt` or the submodule changes.
 `tests/oracle/build/` is gitignored, so nothing else keeps the binary in step with the
@@ -68,6 +69,27 @@ and `tests/prewarm.rs` compares them from the first sample. Only the command abo
 the binary itself read the variable. A fixture generator asks for zero-init explicitly
 (`run_oracle(..., zero_init=True)`) and ignores the variable, so one left set in the
 shell cannot change what a generator writes.
+
+## Benchmark against nam-rs
+
+    ./tests/oracle/bench.sh      # -> markdown table, also tests/oracle/build/bench/results.md
+
+Needs the submodule as in Build, CMake and a C++20 compiler. If `git submodule update`
+cannot fetch the pinned commit, fetch it by hash inside the submodule
+(`git fetch origin <sha> && git checkout <sha>`).
+
+It builds `examples/bench_compare.rs` and `bench.cpp` (the `nam_bench_*` targets, not
+built by `build.sh`), with and without native CPU flags, and runs the reference WaveNet,
+LSTM and A2 models at blocks of 64 to 512 on one pinned core. NAMCore runs exact
+(generic WaveNet, `std::tanh`), with fast tanh, with `NAM_ENABLE_A2_FAST`, and with both.
+It reports µs/sample (median / p99) and each engine's difference from the exact build,
+and fails if the portable nam-rs build leaves the parity bounds of `tests/common`.
+A full run takes a few minutes.
+
+- `NAM_BENCH_SAMPLES`: timed samples per run, a multiple of 512 (default 524288).
+- `NAM_BENCH_CPU`: the core it is pinned to (default 0).
+
+Set the CPU governor to `performance` for numbers worth publishing.
 
 ## Validate the harness
 

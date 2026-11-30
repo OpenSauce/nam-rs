@@ -1014,3 +1014,387 @@ fn from_file_still_reports_a_non_utf8_file_as_io() {
         other => panic!("expected Error::Io, got {other:?}"),
     }
 }
+
+// --- File versions ---
+//
+// The loaders accept the versions NAM Core v0.6.0 accepts and refuse the ones it
+// refuses, for the file and for every model nested in it. The verdicts in the tables
+// below are NAM Core's own, not a reading of its source:
+// `nam_core_gives_the_same_verdict_on_every_version` loads each one with the oracle.
+
+fn fixture_json(name: &str) -> serde_json::Value {
+    let text = std::fs::read_to_string(fixture_path(name)).expect("read fixture");
+    serde_json::from_str(&text).expect("fixture is JSON")
+}
+
+/// `MINIMAL_WAVENET` declaring `version`.
+fn minimal_wavenet_with_version(version: &str) -> serde_json::Value {
+    let mut file: serde_json::Value = serde_json::from_str(MINIMAL_WAVENET).expect("JSON");
+    file["version"] = version.into();
+    file
+}
+
+/// Versions NAM Core loads.
+const ACCEPTED_VERSIONS: &[&str] = &[
+    "0.5.0", // the earliest supported
+    "0.5.4",
+    "0.5.99",
+    "0.6.0",
+    "0.6.7",
+    "0.7.0", // the latest fully supported
+    // A newer patch of the latest minor: NAM Core calls it partially supported,
+    // warns on stderr and carries on.
+    "0.7.1",
+    "0.7.99",
+    "0.7.2147483647",
+    // NAM Core reads each component with `std::stoi`, so leading zeros pass.
+    "0.05.4",
+    "00.7.000",
+];
+
+/// Versions NAM Core refuses, the malformed ones included.
+const REJECTED_VERSIONS: &[&str] = &[
+    // Below the earliest.
+    "0.4.0",
+    "0.4.9",
+    "0.0.0",
+    // A newer minor.
+    "0.8.0",
+    "0.10.0",
+    // A newer major, whatever its minor.
+    "1.0.0",
+    "1.5.0",
+    "1.7.0",
+    "2.0.0",
+    // Not three dot-separated runs of ASCII digits.
+    "",
+    "banana",
+    "0.5",
+    "0.5.0.1",
+    "0..4",
+    "v0.5.4",
+    "0.5.4-beta",
+    "0.5.x",
+    "+0.5.4",
+    "0.-5.4",
+    " 0.5.4",
+    "0.5.4 ",
+    "0.5.4\n",
+    "０.５.４",
+    // A component that does not fit a C++ `int`.
+    "0.7.2147483648",
+    "0.5.99999999999999999999",
+];
+
+fn assert_unsupported_version(result: Result<NamModel, Error>, version: &str, what: &str) {
+    match result {
+        Err(Error::UnsupportedVersion(found)) => assert_eq!(found, version, "{what}"),
+        other => panic!("{what}: expected UnsupportedVersion({version:?}), got {other:?}"),
+    }
+}
+
+#[test]
+fn every_loader_accepts_the_versions_nam_core_loads() {
+    for (i, version) in ACCEPTED_VERSIONS.iter().enumerate() {
+        let json = minimal_wavenet_with_version(version).to_string();
+        let model = assert_every_loader_agrees(&format!("accepted_version_{i}"), &json)
+            .unwrap_or_else(|err| panic!("version {version:?} must load, got {err:?}"));
+        // Kept as written, leading zeros and all.
+        assert_eq!(model.version, *version);
+    }
+}
+
+#[test]
+fn every_loader_refuses_the_versions_nam_core_refuses() {
+    for (i, version) in REJECTED_VERSIONS.iter().enumerate() {
+        let json = minimal_wavenet_with_version(version).to_string();
+        let result = assert_every_loader_agrees(&format!("rejected_version_{i}"), &json);
+        assert_unsupported_version(result, version, "file version");
+    }
+}
+
+#[test]
+fn an_unsupported_version_is_reported_before_the_config_is_read() {
+    // The point of the check: a file too old to have the shape the parser expects
+    // says that it is too old, not that a field is missing.
+    let mut alien_config = minimal_wavenet_with_version("0.4.0");
+    alien_config["config"] = serde_json::json!({ "layer_stack": "from another era" });
+
+    let mut config_not_an_object = minimal_wavenet_with_version("0.4.0");
+    config_not_an_object["config"] = serde_json::json!("see weights");
+
+    let mut no_weights = minimal_wavenet_with_version("0.4.0");
+    no_weights.as_object_mut().unwrap().remove("weights");
+
+    // NAM Core checks the version before it looks the architecture up, too.
+    let mut unknown_architecture = minimal_wavenet_with_version("0.4.0");
+    unknown_architecture["architecture"] = "Transformer".into();
+
+    for (label, file) in [
+        ("alien_config", alien_config),
+        ("config_not_an_object", config_not_an_object),
+        ("no_weights", no_weights),
+        ("unknown_architecture", unknown_architecture),
+    ] {
+        // Each of these is a parse error or an unknown architecture at a version
+        // that is supported...
+        let mut supported = file.clone();
+        supported["version"] = "0.5.4".into();
+        let err = NamModel::from_json_str(&supported.to_string()).expect_err(label);
+        assert!(
+            matches!(err, Error::Json(_) | Error::UnsupportedArchitecture(_)),
+            "{label}: {err:?}"
+        );
+
+        // ...and a version error at one that is not.
+        let result = assert_every_loader_agrees(&format!("old_version_{label}"), &file.to_string());
+        assert_unsupported_version(result, "0.4.0", label);
+    }
+}
+
+#[test]
+fn a_version_that_is_not_a_string_is_still_a_json_error() {
+    // There is no version to name, so the typed parse reports the field.
+    for (label, version) in [
+        ("number", serde_json::json!(0.5)),
+        ("null", serde_json::Value::Null),
+        ("array", serde_json::json!([0, 5, 4])),
+    ] {
+        let mut file = minimal_wavenet_with_version("0.5.4");
+        file["version"] = version;
+        let err =
+            assert_every_loader_agrees(&format!("version_not_a_string_{label}"), &file.to_string())
+                .expect_err(label);
+        assert!(matches!(err, Error::Json(_)), "{label}: {err:?}");
+    }
+}
+
+/// Versions for a nested model. NAM Core builds each one with the loader it uses
+/// for a whole file, so the same rule applies.
+const NESTED_ACCEPTED: &[&str] = &["0.5.0", "0.7.0", "0.7.1"];
+const NESTED_REJECTED: &[&str] = &["0.4.0", "0.8.0", "1.0.0", "banana"];
+
+/// `condition_dsp_mono.nam` with its `condition_dsp` declaring `version`.
+fn with_condition_dsp_version(version: &str) -> serde_json::Value {
+    let mut file = fixture_json("condition_dsp_mono.nam");
+    file["config"]["condition_dsp"]["version"] = version.into();
+    file
+}
+
+/// `slimmable_container.nam` with its second submodel declaring `version`.
+fn with_submodel_version(version: &str) -> serde_json::Value {
+    let mut file = fixture_json("slimmable_container.nam");
+    file["config"]["submodels"][1]["model"]["version"] = version.into();
+    file
+}
+
+/// A model nested two deep: `slimmable_container.nam` with its last submodel
+/// replaced by a WaveNet whose `condition_dsp` declares `version`.
+fn with_submodel_condition_dsp_version(version: &str) -> serde_json::Value {
+    let mut file = fixture_json("slimmable_container.nam");
+    let submodels = file["config"]["submodels"].as_array_mut().unwrap();
+    submodels.last_mut().unwrap()["model"] = with_condition_dsp_version(version);
+    file
+}
+
+#[test]
+fn a_condition_dsp_is_held_to_the_same_versions() {
+    for version in NESTED_ACCEPTED {
+        let json = with_condition_dsp_version(version).to_string();
+        let model = NamModel::from_json_str(&json)
+            .unwrap_or_else(|err| panic!("condition_dsp {version:?} must load, got {err:?}"));
+        Model::from_nam(&model).expect("and build");
+    }
+    for (i, version) in NESTED_REJECTED.iter().enumerate() {
+        let json = with_condition_dsp_version(version).to_string();
+        let result = assert_every_loader_agrees(&format!("condition_dsp_version_{i}"), &json);
+        assert_unsupported_version(result, version, "condition_dsp version");
+    }
+}
+
+#[test]
+fn a_submodel_is_held_to_the_same_versions() {
+    for version in NESTED_ACCEPTED {
+        let json = with_submodel_version(version).to_string();
+        let model = NamModel::from_json_str(&json)
+            .unwrap_or_else(|err| panic!("submodel {version:?} must load, got {err:?}"));
+        Model::from_nam(&model).expect("and build");
+    }
+    for (i, version) in NESTED_REJECTED.iter().enumerate() {
+        let json = with_submodel_version(version).to_string();
+        let result = assert_every_loader_agrees(&format!("submodel_version_{i}"), &json);
+        assert_unsupported_version(result, version, "submodel version");
+    }
+}
+
+#[test]
+fn a_model_nested_two_deep_is_held_to_the_same_versions() {
+    for version in NESTED_ACCEPTED {
+        let json = with_submodel_condition_dsp_version(version).to_string();
+        let model = NamModel::from_json_str(&json)
+            .unwrap_or_else(|err| panic!("{version:?} two deep must load, got {err:?}"));
+        Model::from_nam(&model).expect("and build");
+    }
+    for version in NESTED_REJECTED {
+        let json = with_submodel_condition_dsp_version(version).to_string();
+        assert_unsupported_version(NamModel::from_json_str(&json), version, "two deep");
+    }
+}
+
+/// Whether the NAM Core oracle loads `file`, or `None` when the oracle is not built.
+/// When it refuses, it has to be the version it refuses.
+fn nam_core_loads(label: &str, file: &serde_json::Value) -> Option<bool> {
+    let oracle = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oracle/build/oracle");
+    if !oracle.exists() {
+        return None;
+    }
+    let path = scratch_file(
+        &format!("nam_core_version_{label}.nam"),
+        file.to_string().as_bytes(),
+    );
+    let output = std::process::Command::new(&oracle)
+        .arg("--prewarm-samples")
+        .arg(&path)
+        .output()
+        .expect("run the oracle");
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            // The second is a component too large for an `int`, which NAM Core
+            // refuses by another route.
+            stderr.contains("unsupported version")
+                || stderr.contains("Version string out of range"),
+            "{label}: NAM Core refused the file for another reason: {stderr}"
+        );
+    }
+    Some(output.status.success())
+}
+
+/// The tables above against the live NAM Core oracle, so they are its verdicts and
+/// not a reading of its source: every version, as the file's own and nested, goes
+/// through NAM Core and through nam-rs in the same file. Run it after moving the
+/// NAM Core submodule; that is what tells you its supported range has moved. Skips
+/// when the oracle binary is not built, as in CI.
+#[test]
+fn nam_core_gives_the_same_verdict_on_every_version() {
+    type Craft = fn(&str) -> serde_json::Value;
+    // A whole model that NAM Core can build, where `MINIMAL_WAVENET` only parses.
+    let with_file_version: Craft = |version| {
+        let mut file = fixture_json("reference.nam");
+        file["version"] = version.into();
+        file
+    };
+    let tables: [(&str, Craft, &[&str], &[&str]); 4] = [
+        (
+            "file",
+            with_file_version,
+            ACCEPTED_VERSIONS,
+            REJECTED_VERSIONS,
+        ),
+        (
+            "condition_dsp",
+            with_condition_dsp_version,
+            NESTED_ACCEPTED,
+            NESTED_REJECTED,
+        ),
+        (
+            "submodel",
+            with_submodel_version,
+            NESTED_ACCEPTED,
+            NESTED_REJECTED,
+        ),
+        (
+            "two_deep",
+            with_submodel_condition_dsp_version,
+            NESTED_ACCEPTED,
+            NESTED_REJECTED,
+        ),
+    ];
+
+    let mut checked = 0;
+    for (place, craft, accepted, rejected) in tables {
+        let verdicts = accepted
+            .iter()
+            .map(|version| (version, true))
+            .chain(rejected.iter().map(|version| (version, false)));
+        for (i, (version, expect_loads)) in verdicts.enumerate() {
+            let file = craft(version);
+            let Some(loads) = nam_core_loads(&format!("{place}_{i}"), &file) else {
+                eprintln!("skip: oracle binary not built");
+                return;
+            };
+            assert_eq!(
+                loads, expect_loads,
+                "NAM Core on {place} version {version:?}"
+            );
+
+            let ours = NamModel::from_json_str(&file.to_string());
+            if loads {
+                ours.unwrap_or_else(|err| panic!("{place} version {version:?}: {err:?}"));
+            } else {
+                assert_unsupported_version(ours, version, place);
+            }
+            checked += 1;
+        }
+    }
+    eprintln!("NAM Core agreed on {checked} version verdicts");
+}
+
+#[test]
+fn the_first_unsupported_version_in_file_order_is_the_one_named() {
+    // The file's own version comes before those nested in it...
+    let mut file = fixture_json("condition_dsp_mono.nam");
+    file["version"] = "0.3.0".into();
+    file["config"]["condition_dsp"]["version"] = "0.9.0".into();
+    assert_unsupported_version(
+        NamModel::from_json_str(&file.to_string()),
+        "0.3.0",
+        "file before condition_dsp",
+    );
+
+    // ...and an earlier submodel before a later one. NAM Core names the same two.
+    let mut file = fixture_json("slimmable_container.nam");
+    file["config"]["submodels"][0]["model"]["version"] = "0.3.0".into();
+    file["config"]["submodels"][1]["model"]["version"] = "0.9.0".into();
+    assert_unsupported_version(
+        NamModel::from_json_str(&file.to_string()),
+        "0.3.0",
+        "first submodel before second",
+    );
+}
+
+#[test]
+fn a_nested_model_that_is_never_read_is_not_version_checked() {
+    // Only a WaveNet has a `condition_dsp`. NAM Core never looks at the key in an
+    // LSTM's config and loads this file, so its version cannot be what refuses it.
+    let mut file = fixture_json("reference_lstm.nam");
+    file["config"]["condition_dsp"] = minimal_wavenet_with_version("0.4.0");
+    NamModel::from_json_str(&file.to_string()).expect("stray condition_dsp is ignored");
+}
+
+#[test]
+fn deserializing_a_nam_model_directly_refuses_an_unsupported_version_too() {
+    // `NamModel` implements `Deserialize`, so a caller can skip the loaders. That
+    // route has only `serde_json::Error` to fail with, but it must still fail.
+    let err = serde_json::from_value::<NamModel>(minimal_wavenet_with_version("0.4.0"))
+        .expect_err("0.4.0 must not deserialize");
+    assert!(err.to_string().contains("\"0.4.0\""), "{err}");
+
+    let mut nested = fixture_json("condition_dsp_mono.nam");
+    nested["config"]["condition_dsp"]["version"] = "0.8.0".into();
+    let err = serde_json::from_value::<NamModel>(nested).expect_err("nested 0.8.0");
+    assert!(err.to_string().contains("\"0.8.0\""), "{err}");
+
+    serde_json::from_value::<NamModel>(minimal_wavenet_with_version("0.7.1"))
+        .expect("0.7.1 deserializes");
+}
+
+#[test]
+fn the_unsupported_version_message_names_the_version_and_the_supported_range() {
+    let err =
+        NamModel::from_json_str(&minimal_wavenet_with_version("0.4.2").to_string()).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "unsupported .nam file version \"0.4.2\": supported versions are 0.5.0 up to 0.7.x"
+    );
+}

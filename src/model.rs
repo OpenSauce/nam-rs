@@ -92,7 +92,15 @@ pub const DEFAULT_SAMPLE_RATE: f64 = 48_000.0;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NamModel {
-    /// `.nam` format version string (e.g. `"0.5.4"`).
+    /// The `.nam` format version the file declares, as written (e.g. `"0.5.4"`).
+    ///
+    /// The loaders accept the versions NAM Core loads, `0.5.0` up to any `0.7.x`,
+    /// and refuse every other with [`Error::UnsupportedVersion`], so the version of
+    /// a file that parsed is in that range. A `0.7.x` after `0.7.0` is one NAM Core
+    /// supports only partially and warns about; it loads here without comment, so
+    /// compare this field if you want to tell the user. A nested model carries a
+    /// version of its own, held to the same range, and it can be a later `0.7.x`
+    /// when this one is not.
     pub version: String,
     /// Model architecture, e.g. `"WaveNet"`.
     pub architecture: String,
@@ -164,6 +172,80 @@ pub enum ModelConfig {
     Slimmable(SlimmableConfig),
 }
 
+/// The oldest `.nam` format version the loaders accept, as `[major, minor, patch]`.
+/// NAM Core's `EARLIEST_SUPPORTED_NAM_FILE_VERSION`.
+const EARLIEST_SUPPORTED_VERSION: [i32; 3] = [0, 5, 0];
+
+/// The newest `.nam` format version NAM Core supports in full, its
+/// `LATEST_FULLY_SUPPORTED_NAM_FILE_VERSION`. A later patch of the same minor still
+/// loads; see [`is_supported_version`].
+const LATEST_FULLY_SUPPORTED_VERSION: [i32; 3] = [0, 7, 0];
+
+/// Splits a version into `[major, minor, patch]`, or `None` when it is not three
+/// dot-separated runs of ASCII digits that each fit an `i32`.
+///
+/// That is what NAM Core reads: it matches the string against `^\d+\.\d+\.\d+$`,
+/// then takes each component with `std::stoi`, which fails on one too large for an
+/// `int`. Leading zeros pass. A sign, whitespace, a `v` prefix, a pre-release suffix
+/// or a fourth component do not.
+fn parse_version(version: &str) -> Option<[i32; 3]> {
+    let mut components = version.split('.');
+    let mut parsed = [0; 3];
+    for slot in &mut parsed {
+        let component = components.next()?;
+        if component.is_empty() || !component.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        *slot = component.parse().ok()?;
+    }
+    components.next().is_none().then_some(parsed)
+}
+
+/// Whether NAM Core loads a `.nam` file that declares this version: its
+/// `is_version_supported` (`NAM/get_dsp.cpp`, v0.6.0).
+///
+/// NAM Core gives one of three answers. *Yes* runs from the earliest supported
+/// version to the latest fully supported one. *Partial* is a later patch of the
+/// latest minor: NAM Core prints a warning and loads the file all the same. A
+/// library has nowhere to print, so both are `true` here. *No* is everything else:
+/// older than the earliest, a newer minor, a newer major, or a string
+/// [`parse_version`] cannot read.
+fn is_supported_version(version: &str) -> bool {
+    let Some(parsed) = parse_version(version) else {
+        return false;
+    };
+    let [major, minor, _] = parsed;
+    let [latest_major, latest_minor, _] = LATEST_FULLY_SUPPORTED_VERSION;
+    // Arrays compare component by component, major first.
+    parsed >= EARLIEST_SUPPORTED_VERSION && major <= latest_major && minor <= latest_minor
+}
+
+/// The first version in `file` that [`is_supported_version`] refuses: the file's
+/// own, then those of the models nested in it, in file order. NAM Core checks them
+/// in that order too, each nested model as it is built.
+///
+/// A nested model is looked for only where the file's architecture reads one, in a
+/// WaveNet's `condition_dsp` and a SlimmableContainer's submodels, so a stray key
+/// that nothing parses is not held to a version. A model with no `version` string
+/// has nothing to refuse here, and the typed parse reports it.
+fn first_unsupported_version(file: &serde_json::Value) -> Option<&str> {
+    let version = file.get("version")?.as_str()?;
+    if !is_supported_version(version) {
+        return Some(version);
+    }
+    let config = file.get("config")?;
+    match file.get("architecture")?.as_str()? {
+        "WaveNet" => first_unsupported_version(config.get("condition_dsp")?),
+        "SlimmableContainer" => config
+            .get("submodels")?
+            .as_array()?
+            .iter()
+            .filter_map(|submodel| submodel.get("model"))
+            .find_map(first_unsupported_version),
+        _ => None,
+    }
+}
+
 impl<'de> Deserialize<'de> for NamModel {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -185,6 +267,13 @@ impl<'de> Deserialize<'de> for NamModel {
         }
 
         let raw = Raw::deserialize(deserializer)?;
+        // The loaders refuse an unsupported version with a typed error before they
+        // get here. This covers a `NamModel` deserialized any other way, and the
+        // models nested in it. `config` is still raw, so nothing whose shape
+        // depends on the version has been read yet.
+        if !is_supported_version(&raw.version) {
+            return Err(de::Error::custom(Error::UnsupportedVersion(raw.version)));
+        }
         let config = match raw.architecture.as_str() {
             "WaveNet" => {
                 let raw_wn: RawWaveNetConfig =
@@ -422,15 +511,18 @@ impl NamModel {
     ///
     /// Convenience over [`std::fs::read_to_string`] + [`Self::from_json_str`].
     /// Returns [`Error::Io`] if the file can't be read as UTF-8 text, or
-    /// [`Error::Json`] if its contents aren't valid `.nam` JSON. An unknown
-    /// architecture returns [`Error::UnsupportedArchitecture`].
+    /// [`Error::Json`] if its contents aren't valid `.nam` JSON. A file version
+    /// outside the supported range returns [`Error::UnsupportedVersion`], and an
+    /// unknown architecture returns [`Error::UnsupportedArchitecture`].
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, Error> {
         Self::parse(std::fs::read_to_string(path)?.as_bytes())
     }
 
     /// Parse a `.nam` model from a JSON string already in memory.
     ///
-    /// Returns [`Error::Json`] if the text isn't valid `.nam` JSON, or
+    /// Returns [`Error::Json`] if the text isn't valid `.nam` JSON,
+    /// [`Error::UnsupportedVersion`] when the file, or a model nested in it,
+    /// declares a version outside the supported range, or
     /// [`Error::UnsupportedArchitecture`] when the file declares an architecture
     /// this crate does not support. If you hold bytes rather than a `&str`, use
     /// [`Self::from_slice`] instead of converting them.
@@ -446,7 +538,8 @@ impl NamModel {
     /// [`String::from_utf8`] to reach [`Self::from_json_str`].
     ///
     /// Fails exactly as [`Self::from_json_str`] does on the same document:
-    /// [`Error::Json`] if the bytes aren't valid `.nam` JSON, or
+    /// [`Error::Json`] if the bytes aren't valid `.nam` JSON,
+    /// [`Error::UnsupportedVersion`] for a version outside the supported range, or
     /// [`Error::UnsupportedArchitecture`] when the file declares an architecture
     /// this crate does not support. Bytes that are not valid UTF-8 are not valid
     /// JSON, and are reported as [`Error::Json`] too.
@@ -486,8 +579,9 @@ impl NamModel {
     /// Returns [`Error::Io`] if the reader fails, carrying its error unchanged.
     /// Otherwise fails exactly as [`Self::from_slice`] does on the bytes read:
     /// [`Error::Json`] if they aren't valid `.nam` JSON (including bytes that are
-    /// not UTF-8), or [`Error::UnsupportedArchitecture`] for an architecture this
-    /// crate does not support.
+    /// not UTF-8), [`Error::UnsupportedVersion`] for a version outside the
+    /// supported range, or [`Error::UnsupportedArchitecture`] for an architecture
+    /// this crate does not support.
     ///
     /// ```no_run
     /// use nam_rs::NamModel;
@@ -514,9 +608,16 @@ impl NamModel {
     /// parse alone would not, because `serde_json` skips the string values of fields
     /// it ignores without validating them.
     fn parse(json: &[u8]) -> Result<Self, Error> {
-        // Name an unknown architecture before the typed parse gets to it: from
-        // there it could only surface as an opaque `Error::Json`.
         let value: serde_json::Value = serde_json::from_slice(json)?;
+        // Name an unsupported version before the typed parse gets to it, the file's
+        // or a nested model's. From there it could only surface as an opaque
+        // `Error::Json`, and more likely as a complaint about a field, since a file
+        // of another version need not have the shape the typed parse expects. NAM
+        // Core checks the version before the architecture too.
+        if let Some(version) = first_unsupported_version(&value) {
+            return Err(Error::UnsupportedVersion(version.to_owned()));
+        }
+        // Name an unknown architecture before the typed parse gets to it, likewise.
         if let Some(architecture) = value.get("architecture").and_then(|value| value.as_str()) {
             if !matches!(architecture, "WaveNet" | "LSTM" | "SlimmableContainer") {
                 return Err(Error::UnsupportedArchitecture(architecture.to_owned()));

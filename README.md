@@ -159,6 +159,10 @@ Numbers vary with CPU and model size, so run `cargo bench` on your own target. T
 `nam-rs` is `0.x`: a breaking change bumps the minor version. Each release's notes are
 on the [releases page](https://github.com/OpenSauce/nam-rs/releases).
 
+The public enums and the config structs parsed from a `.nam` file are
+`#[non_exhaustive]`, so a new architecture, error or config key is not a breaking change.
+Match on them with a wildcard arm, and get a config by parsing a file.
+
 ## Development
 
 ```bash

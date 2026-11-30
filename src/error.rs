@@ -1,7 +1,11 @@
 use thiserror::Error;
 
 /// Errors produced when loading or building a NAM model.
+///
+/// `#[non_exhaustive]` so a new error doesn't break downstream `match`es: give a
+/// `match` on it a wildcard arm.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The `.nam` JSON could not be parsed.
     #[error("failed to parse .nam JSON: {0}")]

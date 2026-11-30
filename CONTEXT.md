@@ -60,7 +60,9 @@ convolutions after the last layer array. `head_scale` is the output gain, not a 
 Numeric agreement with the reference implementations for the same file and input, from the
 first sample: a bound on the error-to-signal ratio and a bound on any one sample. The two
 bounds are constants in `tests/common/mod.rs`, which the crate doc's design contract
-restates for users.
+restates for users. For a Sequential the reference is the Settled chain: the Python
+trainer, and NAM Core reset with a buffer long enough to settle it, which a host's buffer
+need not be.
 Unqualified "parity" always means this.
 
 **Feature coverage**:
@@ -110,10 +112,10 @@ Running silence through a model before real audio so that it starts Settled and 
 block is clean. Distinct from Warmup, which is the transient that prewarming removes. Done
 at load, and a reset returns the model to the state it left. (NAM Core prewarms on reset
 too, by pushing more silence onto the state the model is in.) Its length is the Receptive
-field for a WaveNet, half a second for an LSTM, and zero for a Linear. NAM Core's length
-for a Sequential is the sum of its children's, which is what `prewarm_samples()` reports;
-this crate runs the chain for its Receptive field on top of that, which is what it takes
-for every child to be Settled.
+field for a WaveNet, half a second for an LSTM, and zero for a Linear. For a Sequential it
+is what the children need for their own state, added up, plus the chain's Receptive field:
+what it takes for every child to be Settled. NAM Core counts the first part alone, and
+settles a chain only when the host's buffer rounds that up far enough.
 
 **Conditioning**:
 The side-chain signal fed to a WaveNet's layer arrays alongside the audio. Usually the input

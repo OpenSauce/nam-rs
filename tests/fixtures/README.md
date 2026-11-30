@@ -67,11 +67,6 @@ python3 tests/fixtures/make_prewarm_fixtures.py   # records their prewarm length
 Each response is seeded noise (`random.Random`, a fixed seed per file) under an
 exponential decay, so the script reproduces the committed `.nam` files exactly.
 
-Every Linear fixture has to state a `sample_rate`. The oracle harness resets a model at
-the rate its file gives, and NAM Core's Linear throws on a file that gives none
-("Linear processing sample rate must be finite and positive"), which aborts the harness.
-nam-rs loads such a file at the 48 kHz default.
-
 **The oracle is NAM Core, and the tap order is NAM Core's.** NAM Core reads a Linear's
 `weights` as the impulse response in causal order: `weights[0]` is applied to the
 current sample, so a unit impulse comes out as the weights in file order. Measured on
@@ -93,7 +88,8 @@ size of the difference between the two methods.
 
 Every Linear file carries a `sample_rate`: NAM Core resamples a response when it is
 reset at another rate than the file's, and refuses a reset at an unknown one, so the
-oracle needs the rate to run at.
+oracle needs the rate to run at: without one the harness aborts. nam-rs loads such a
+file at the 48 kHz default.
 
 ## LSTM fixtures
 

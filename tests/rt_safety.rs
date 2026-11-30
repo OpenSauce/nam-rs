@@ -200,8 +200,9 @@ fn slimmable_process_and_select_do_not_allocate() {
     });
 }
 
-/// A WaveNet with a nested condition_dsp, a WaveNet conditioned by an LSTM, an LSTM,
-/// and a container (an LSTM and two WaveNets): every shape state can take.
+/// A WaveNet with a dilated head, a WaveNet with a nested condition_dsp, a WaveNet
+/// conditioned by an LSTM, an LSTM, and a container (an LSTM and two WaveNets): every
+/// shape state can take.
 const STATEFUL_FIXTURES: [&str; 5] = [
     "a2_head_dilation.nam",
     "wavenet_condition_dsp.nam",

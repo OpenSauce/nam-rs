@@ -45,7 +45,8 @@ pub enum Model {
 ///   submodel first, so it starts from the settled state every time. **This is what
 ///   NAM Core does**: its `SetSlimmableSize` resets the submodel it is about to
 ///   activate. The switch is still a start from silence, but it is the same start
-///   on every switch.
+///   on every switch. (`select_and_reset` lists the two cases where the reset
+///   itself is not NAM Core's to the letter.)
 ///
 /// [`Model::from_nam`] and [`Model::reset`] settle every submodel, not only the
 /// active one, so the first switch to each one lands on an already settled submodel
@@ -86,14 +87,16 @@ impl Slimmable {
     /// in NAM Core, because the last submodel takes every value the others do not:
     /// its own `max_value` is not a boundary the dial can cross.
     ///
-    /// Breakpoint `i` is the smallest value for which
-    /// [`set_slim_size`](Self::set_slim_size) activates submodel `i + 1`; anything
-    /// below it activates an earlier submodel. A host can use them to snap a width
-    /// control to the submodel boundaries, or to label its steps.
-    ///
     /// The values are the file's own, unmodified. A well-formed file lists its
-    /// submodels in ascending `max_value` order, so the breakpoints ascend too, but
-    /// this crate does not enforce that ordering at load.
+    /// submodels in ascending `max_value` order, so the breakpoints ascend too.
+    /// Breakpoint `i` is then the smallest value for which
+    /// [`set_slim_size`](Self::set_slim_size) activates submodel `i + 1`, and
+    /// anything below it activates an earlier submodel: a host can use them to snap
+    /// a width control to the submodel boundaries, or to label its steps.
+    ///
+    /// This crate does not enforce that ordering at load (NAM Core refuses such a
+    /// file). On a file that breaks it the breakpoints are out of order too, and a
+    /// submodel can be unreachable by dial value.
     ///
     /// Borrows the stored thresholds: no allocation, real-time-safe.
     pub fn size_breakpoints(&self) -> &[f32] {
@@ -122,19 +125,31 @@ impl Slimmable {
     /// sound the same every time rather than depend on what the submodel was fed the
     /// last time it was active.
     ///
-    /// The details, all as in NAM Core:
+    /// Which submodel is reset, and when, is as in NAM Core:
     ///
     /// - **Only the incoming submodel is reset.** The one being switched away from,
     ///   and every other, keeps its state.
     /// - **Nothing happens if the submodel is already active** (after clamping). The
-    ///   audio in flight is not interrupted. To reset the active submodel, call
-    ///   [`Model::reset`].
+    ///   audio in flight is not interrupted. ([`Model::reset`] does reset the active
+    ///   submodel, along with every other one in the container.)
     ///
-    /// The reset is [`Model::reset`] applied to that one submodel: it returns to the
-    /// prewarmed state, settled against silence, that [`Model::from_nam`] built it
-    /// in. That holds on a container built with [`Model::from_nam_without_prewarm`]
-    /// too; there is no variant that resets the incoming submodel to its zero-filled
-    /// state.
+    /// The reset itself is what [`Model::reset`] does, applied to that one submodel:
+    /// it returns to the prewarmed state, settled against silence, that
+    /// [`Model::from_nam`] built it in. That differs from NAM Core in two cases:
+    ///
+    /// - **An LSTM submodel.** NAM Core's reset does not clear an LSTM's hidden and
+    ///   cell state: it runs the prewarm's half second of silence through whatever
+    ///   state the submodel was left in. Here the submodel returns to the same
+    ///   settled state every time. The two agree as far as that half second makes
+    ///   the LSTM forget its old state.
+    /// - **A container built with [`Model::from_nam_without_prewarm`].** The incoming
+    ///   submodel still returns to the settled state, where NAM Core with prewarm
+    ///   switched off does not prewarm on a switch. There is no variant of this
+    ///   method that resets to the zero-filled state. Such a container therefore
+    ///   ends up mixed: the submodels that have been switched to this way are
+    ///   settled, and the others, including the one that was active from the start,
+    ///   are still zero-filled. [`Model::reset`] settles all of them, and
+    ///   [`Model::reset_without_prewarm`] zero-fills all of them.
     ///
     /// Real-time-safe: no allocation, no locks, no system calls. The reset copies
     /// back the settled state captured at load and does not run the model, so it is
@@ -1069,14 +1084,48 @@ mod tests {
             .join("tests/fixtures/slimmable_container.nam");
         let nam = NamModel::from_json_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let probe = vec![0.3_f32; 64];
-        for i in 0..2 {
+        for i in 0..3 {
             let want = run_on(&mut container(), i, &probe);
             let mut cold = Model::from_nam_without_prewarm(&nam).unwrap();
-            cold.as_slimmable_mut().unwrap().select_and_reset(i);
+            let s = cold.as_slimmable_mut().unwrap();
+            // Come from another submodel, so `i` is the incoming one even when it is
+            // the submodel a fresh container has active (a switch to that is a no-op).
+            s.select((i + 1) % 3);
+            s.select_and_reset(i);
             let mut got = probe.clone();
             cold.process_buffer(&mut got);
             assert_eq!(got, want, "submodel {i}");
         }
+    }
+
+    #[test]
+    fn select_and_reset_leaves_a_container_built_without_prewarm_mixed() {
+        // The documented consequence of the two rules above on such a container: a
+        // submodel that is switched to is settled, and the one that was active from
+        // the start is never the incoming one, so it stays zero-filled.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/slimmable_container.nam");
+        let nam = NamModel::from_json_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let probe = vec![0.3_f32; 64];
+        let fresh_cold = || Model::from_nam_without_prewarm(&nam).unwrap();
+        let start = fresh_cold().as_slimmable().unwrap().active_index();
+        let zero_filled = run_on(&mut fresh_cold(), start, &probe);
+        let settled = run_on(&mut container(), start, &probe);
+        assert_ne!(
+            zero_filled, settled,
+            "the two starts must differ to tell apart"
+        );
+
+        let mut cold = fresh_cold();
+        cold.as_slimmable_mut().unwrap().select_and_reset(start);
+        let mut got = probe.clone();
+        cold.process_buffer(&mut got);
+        assert_eq!(got, zero_filled, "the starting submodel is left as it was");
+
+        // `Model::reset` is the way out: it settles every submodel, this one included.
+        let mut cold = fresh_cold();
+        cold.reset();
+        assert_eq!(run_on(&mut cold, start, &probe), settled);
     }
 
     #[test]

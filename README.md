@@ -17,8 +17,9 @@ thread: a JACK callback, a VST3/CLAP `process()`, or any real-time audio graph.
 - **Matches the reference.** Output is checked against the Python and C++ implementations
   from the first sample. Across 109 real captures it differs from NAM Core by less than
   −129 dBFS RMS, and by at most `1.3e-5` on any one sample.
-- **Fast.** A standard WaveNet runs about 23× faster than real time on one core, with an
-  AVX2 build selected at run time on x86-64.
+- **Fast.** A typical amp model uses about 4% of one CPU core on a desktop machine,
+  which leaves the rest for your signal chain. The fastest code path for your CPU is
+  picked automatically, with no compiler flags to set.
 - **Current.** WaveNet, LSTM and NAM's second-generation A2 models, including the
   slimmable ones that trade quality for CPU on a dial.
 

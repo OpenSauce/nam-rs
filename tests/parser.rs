@@ -740,7 +740,7 @@ fn the_older_sequential_layout_is_refused() {
     let message = err.to_string();
     assert!(
         message.contains("Sequential child 0 is not a complete model")
-            && message.contains("older layout"),
+            && message.contains("bare child configs"),
         "{message}"
     );
 }

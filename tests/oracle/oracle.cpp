@@ -23,6 +23,8 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -101,8 +103,11 @@ int main(int argc, char** argv)
   }
 
   // Write output as a flat JSON array of f32-precision values (the crate runs f32).
+  // max_digits10 (9 for float) is what it takes for every f32 to survive the trip
+  // through text; the stream's default of 6 significant digits rounds them.
   std::ofstream of(argv[3]);
   if (!of) { std::fprintf(stderr, "cannot open output %s\n", argv[3]); return 1; }
+  of << std::setprecision(std::numeric_limits<float>::max_digits10);
   of << "[";
   for (int i = 0; i < n; ++i)
   {

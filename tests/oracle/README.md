@@ -30,6 +30,10 @@ sample; `tests/prewarm.rs` compares every sample. (`tests/parity.rs` predates th
 still skips the receptive field.) The raw `WaveNet::new` / `Lstm::new` constructors do
 not prewarm.
 
+Each output sample is written with 9 significant digits
+(`std::numeric_limits<float>::max_digits10`), enough for every f32 to survive the trip
+through text, so a fixture value parses back to exactly the f32 NAMCore computed.
+
 The harness also reports NAMCore's prewarm length, the reference for
 `Model::prewarm_samples()`:
 
@@ -49,4 +53,6 @@ from the first sample, switch prewarm off:
 Check out a new tag in the submodule, rebuild, re-run the cross-check, and regenerate
 all oracle-derived fixtures. If a regenerated file differs from the committed one,
 find out why before committing it: the v0.5.3 to v0.6.0 bump reproduced every
-committed oracle fixture bit for bit.
+committed oracle fixture byte for byte. (Those files held 6 significant digits, which
+is what the harness wrote then. They have since been regenerated at 9, so a comparison
+now reaches the last bit of each f32.)

@@ -245,12 +245,13 @@
 //! host. The reference a chain is held to here is the settled one: NAM Core reset
 //! with a buffer long enough to settle the chain (one of `prewarm_samples()` always
 //! is), which is also what the Python trainer's forward pass gives, since it pads
-//! the chain as a whole by its receptive field. A host with a shorter buffer starts with part of the first child's startup
-//! transient still in the later children's histories. The NAM plugin is one: it
-//! resets a model with 2048 samples. For NAM's standard WaveNet followed by a
-//! 6000-tap impulse response, NAM Core reset that way is up to `4.4e-3` away from the
-//! settled chain, against a peak of `0.22`, and more than `1e-4` away for most of the
-//! first 3400 samples, about 70 ms. To start where such a host does, build with
+//! the chain as a whole by its receptive field. A host with a shorter buffer starts
+//! with part of the first child's startup transient still in the later children's
+//! histories. The NAM plugin is one: it resets a model with 2048 samples. For NAM's
+//! standard WaveNet followed by a 6000-tap impulse response, NAM Core reset that way
+//! is up to `4.4e-3` away from the settled chain, against a peak of `0.22`, and more
+//! than `1e-4` away for most of the first 3400 samples, about 70 ms. To start where
+//! such a host does, build with
 //! [`Model::from_nam_without_prewarm`] and push silence for NAM Core's own count,
 //! `prewarm_samples() - receptive_field()`, rounded up to a whole number of the
 //! host's buffers. [`Sequential`] has the details.

@@ -6,9 +6,11 @@
 //! a tight float tolerance.
 //!
 //! The fixtures are committed under `tests/fixtures/`; `gen_fixtures.py` regenerates
-//! them (see `tests/fixtures/README.md`). The comparison skips the receptive-field
-//! warmup — torch's training forward and a streaming engine use different zero-history
-//! conventions there — and asserts steady-state parity, where the match is ~1.5e-7.
+//! them (see `tests/fixtures/README.md`). Most comparisons here predate prewarm and
+//! skip the receptive field, where torch's training forward and a streaming engine
+//! that starts from zero history differ, and assert steady-state parity, where the
+//! match is ~1.5e-7. The high-gain test compares from the first sample, as everything
+//! in `tests/prewarm.rs` does.
 
 use std::path::Path;
 
@@ -16,10 +18,11 @@ use nam_rs::{Model, NamModel, WaveNet};
 
 mod common;
 
-/// Max absolute per-sample deviation the committed fixtures are held to. They all
-/// peak below 1 and sit far inside it. (NAM Core runs in `f32`; this is the tolerance
-/// NeuralAudio uses.) The parity bounds proper, which also have to hold for loud and
-/// for real models, are in `tests/common/mod.rs`.
+/// Max absolute per-sample deviation the committed fixtures are held to, bar the
+/// high-gain one. They peak below 1 and sit far inside it. (NAM Core runs in `f32`;
+/// this is the tolerance NeuralAudio uses.) The parity bounds proper, which also
+/// have to hold for loud and for real models, are in `tests/common/mod.rs`; every
+/// comparison here is held to those too.
 const TOLERANCE: f32 = 1e-5;
 
 fn fixture(name: &str) -> std::path::PathBuf {
@@ -83,6 +86,7 @@ fn assert_parity_full_lstm(model_file: &str, input_file: &str, expected_file: &s
     assert_eq!(signal.len(), expected.len(), "fixture length mismatch");
 
     net.process_buffer(&mut signal);
+    common::assert_parity(model_file, &signal, &expected);
 
     let max_err = signal
         .iter()
@@ -122,6 +126,7 @@ fn matches_reference_slimmable_container() {
 
         let mut signal = input.clone();
         model.process_buffer(&mut signal);
+        common::assert_parity(&format!("submodel {i}"), &signal[rf..], &expected[rf..]);
 
         let max_err = signal[rf..]
             .iter()
@@ -162,6 +167,7 @@ fn namcore_a2_example_matches_namcore_oracle() {
 
         let mut signal = input.clone();
         model.process_buffer(&mut signal);
+        common::assert_parity(&format!("submodel {i}"), &signal[rf..], &expected[rf..]);
 
         let max_err = signal[rf..]
             .iter()
@@ -370,14 +376,13 @@ fn high_gain_model_matches_namcore_oracle() {
     net.process_buffer(&mut got);
     let want = load_samples("expected_slimmable_wavenet.json");
 
-    let diff = common::diff(&got, &want);
+    let diff = common::assert_parity("slimmable_wavenet.nam", &got, &want);
     eprintln!("slimmable_wavenet.nam: {diff}");
     assert!(
         diff.peak > 10.0,
         "this fixture is here for its output level, but peaks at {}",
         diff.peak
     );
-    assert!(diff.within_bounds(), "slimmable_wavenet.nam: {diff}");
 }
 
 /// Load `model_file`, run `input_file` through it, and assert steady-state parity

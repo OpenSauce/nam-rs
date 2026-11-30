@@ -38,9 +38,9 @@ The harness runs a fresh `Reset`, which **prewarms** the model: that is NAMCore'
 own behaviour, and every committed oracle fixture was generated that way except the
 three `expected_*_zero_init.json` files (see below).
 `Model::from_nam` prewarms too, so a nam-rs model matches these outputs from the first
-sample; `tests/prewarm.rs` compares every sample. (`tests/parity.rs` predates that and
-still skips the receptive field.) The raw `WaveNet::new` / `Lstm::new` constructors do
-not prewarm.
+sample; `tests/prewarm.rs` compares every sample. (Most of `tests/parity.rs` predates
+that and still skips the receptive field.) The raw `WaveNet::new` / `Lstm::new`
+constructors do not prewarm.
 
 Each output sample is written with 9 significant digits
 (`std::numeric_limits<float>::max_digits10`), enough for every f32 to survive the trip

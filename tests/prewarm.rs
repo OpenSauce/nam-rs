@@ -3,8 +3,8 @@
 //!
 //! Every reference settles a model against silence before real audio: NAM Core's
 //! `Reset()` prewarms, and torch's forward pre-pads with zeros. `Model::from_nam`
-//! does the same, so here nothing is skipped. (`tests/parity.rs` predates this and
-//! compares steady state only, skipping the receptive field.)
+//! does the same, so here nothing is skipped. (Most of `tests/parity.rs` predates
+//! this and skips the receptive field.)
 //!
 //! The opt-out, `Model::from_nam_without_prewarm` / `Model::reset_without_prewarm`,
 //! must give the zero-filled starting state instead: NAM Core with prewarm off, and
@@ -75,8 +75,7 @@ fn max_err(got: &[f32], want: &[f32]) -> f32 {
 fn default_err(model_file: &str, input_file: &str, expected_file: &str) -> f32 {
     let got = run(&mut build(model_file), &load_samples(input_file));
     let want = load_samples(expected_file);
-    let diff = common::diff(&got, &want);
-    assert!(diff.within_bounds(), "{model_file}: {diff}");
+    common::assert_parity(model_file, &got, &want);
     max_err(&got, &want)
 }
 
@@ -298,10 +297,10 @@ fn from_nam_container_settles_every_submodel() {
     for i in 0..2 {
         let mut model = build("namcore_a2.nam");
         select(&mut model, i);
-        let err = max_err(
-            &run(&mut model, &input),
-            &load_samples(&format!("expected_namcore_a2_{i}.json")),
-        );
+        let got = run(&mut model, &input);
+        let want = load_samples(&format!("expected_namcore_a2_{i}.json"));
+        common::assert_parity(&format!("namcore_a2 submodel {i}"), &got, &want);
+        let err = max_err(&got, &want);
         eprintln!("namcore_a2 submodel {i}: from_nam max err from sample 0 = {err:.3e}");
         assert!(
             err <= TOLERANCE,
@@ -439,7 +438,9 @@ fn without_prewarm_matches_the_zero_init_oracle_from_sample_zero() {
         let want = load_samples(expected);
 
         let mut cold = build_without_prewarm(model);
-        let err = max_err(&run(&mut cold, &input), &want);
+        let got = run(&mut cold, &input);
+        common::assert_parity(model, &got, &want);
+        let err = max_err(&got, &want);
         eprintln!("{model}: without prewarm vs zero-init oracle, max err = {err:.3e}");
         assert!(
             err <= TOLERANCE,
@@ -706,6 +707,7 @@ fn real_a2_captures_match_namcore_oracle_from_sample_zero() {
     // Every capture runs before anything is asserted, so one failure does not hide
     // the others.
     let mut failures = Vec::new();
+    let (mut worst_err, mut worst_esr) = (0.0_f32, 0.0_f64);
     let mut checked = 0;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -730,6 +732,8 @@ fn real_a2_captures_match_namcore_oracle_from_sample_zero() {
         if !diff.within_bounds() {
             failures.push(format!("{name:?}: from_nam: {diff}"));
         }
+        worst_err = worst_err.max(diff.max_err);
+        worst_esr = worst_esr.max(diff.esr);
 
         let mut cold = Model::from_nam_without_prewarm(&nam).unwrap();
         let diff = common::diff(&run(&mut cold, &signal), &zero_init);
@@ -739,7 +743,11 @@ fn real_a2_captures_match_namcore_oracle_from_sample_zero() {
         }
         checked += 1;
     }
-    eprintln!("real capture parity from sample 0: checked {checked} file(s)");
+    eprintln!(
+        "real capture parity from sample 0: checked {checked} file(s); against the \
+         prewarmed oracle the worst max err is {worst_err:.2e} and the worst ESR \
+         {worst_esr:.2e}"
+    );
     assert!(
         failures.is_empty(),
         "{} of {checked} real captures outside the parity bounds:\n{}",

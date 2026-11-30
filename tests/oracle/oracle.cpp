@@ -8,10 +8,10 @@
 // By default the model is PREWARMED, which is NAMCore's own behaviour: Reset() runs
 // prewarm() (unconditionally at v0.5.3; by default, and switchable, since v0.5.4).
 // nam-rs's Model::from_nam prewarms too, so a default run matches it from the first
-// sample; tests/prewarm.rs compares every sample. (tests/parity.rs predates that and
-// still skips the receptive field.) The raw WaveNet::new / Lstm::new constructors do
-// not prewarm, so they differ from a default run over the startup transient. Every
-// committed oracle fixture was generated this way except the
+// sample; tests/prewarm.rs compares every sample. (Most of tests/parity.rs predates
+// that and still skips the receptive field.) The raw WaveNet::new / Lstm::new
+// constructors do not prewarm, so they differ from a default run over the startup
+// transient. Every committed oracle fixture was generated this way except the
 // expected_*_zero_init.json files.
 //
 // Set NAM_ORACLE_ZERO_INIT=1 to switch prewarm off and get zero-init streaming, which

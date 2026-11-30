@@ -35,7 +35,7 @@
 //!    difference from the reference: an error-to-signal ratio (error energy over
 //!    reference energy) of at most `1e-10`, and no sample off by more than `1e-4`,
 //!    times the reference's peak where that is above 1. Real models sit far inside
-//!    both: over 109 captures the worst error-to-signal ratio is `1.4e-12` and the
+//!    both: over 109 captures the worst error-to-signal ratio is `2.5e-12` and the
 //!    worst sample is `1.3e-5` off. Enforced by `tests/parity.rs` and
 //!    `tests/prewarm.rs` against reference-generated fixtures.
 //! 2. **Real-time safety.** [`Model::process_buffer`] performs no heap allocation, no

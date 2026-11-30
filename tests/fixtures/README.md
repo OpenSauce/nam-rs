@@ -191,8 +191,10 @@ Prewarming removes the difference: pushing `prewarm_samples()` zeros through a
 zero-filled model is the streaming equivalent of torch's zero pre-padding, and it is
 what NAM Core's `Reset()` does. `Model::from_nam` now prewarms, so `tests/prewarm.rs`
 compares **every** sample, with no skip, against the torch fixtures and against the
-NAMCore oracle outputs (which are prewarmed runs). `tests/parity.rs` predates that and
-still skips the receptive field; the raw `WaveNet::new` it uses does not prewarm.
+NAMCore oracle outputs (which are prewarmed runs). Most of `tests/parity.rs` predates
+that and still skips the receptive field; the raw `WaveNet::new` it uses there does
+not prewarm. Its high-gain test (`expected_slimmable_wavenet.json`) compares from the
+first sample.
 
 ## Layering of validation
 

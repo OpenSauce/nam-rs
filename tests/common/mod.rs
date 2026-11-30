@@ -8,7 +8,7 @@
 //!   peak where that is above 1.
 //!
 //! Two, because they catch different things. The ESR is steady from model to model
-//! (`1e-14` to `1.4e-12` over 109 real captures), so it is the sensitive one: it
+//! (at most `2.5e-12` over 109 real captures), so it is the sensitive one: it
 //! notices a forward pass that has drifted a little everywhere. The largest error on
 //! a single sample is not steady: rounding differences are amplified where a model's
 //! small-signal gain is high, and the odd sample lands near `1e-5`. That bound is
@@ -16,7 +16,9 @@
 //! averages away. Measurements: issue #73.
 //!
 //! The committed fixtures are also held to a plain `1e-5` per sample by the tests
-//! that use them. They all peak below 1 and sit far inside it.
+//! that use them: they peak below 1 and sit far inside it. The exception is the
+//! high-gain one (`expected_slimmable_wavenet.json`, peak 61), which no fixed
+//! per-sample tolerance fits and which is held to these bounds alone.
 
 // Each test crate uses its own subset of this module.
 #![allow(dead_code)]
@@ -63,6 +65,13 @@ pub fn diff(got: &[f32], want: &[f32]) -> Diff {
         f64::INFINITY
     };
     Diff { max_err, esr, peak }
+}
+
+/// Panic unless `got` is within both parity bounds of the reference `want`.
+pub fn assert_parity(what: &str, got: &[f32], want: &[f32]) -> Diff {
+    let diff = diff(got, want);
+    assert!(diff.within_bounds(), "{what}: {diff}");
+    diff
 }
 
 impl Diff {

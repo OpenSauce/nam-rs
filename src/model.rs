@@ -18,9 +18,18 @@ use crate::error::Error;
 /// distinct activation per layer) is not modeled and is captured as
 /// [`ActivationSpec::Unsupported`], which the runtime rejects with
 /// [`crate::Error::UnsupportedFeature`] rather than silently mis-running.
+///
+/// `#[non_exhaustive]` so a new shape doesn't break downstream `match`es: give a
+/// `match` on it a wildcard arm.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ActivationSpec {
     /// A single named activation, with an optional negative slope (LeakyReLU).
+    ///
+    /// `#[non_exhaustive]` so a new activation parameter doesn't break downstream
+    /// code: a pattern on it ends in `..`, and a value comes from parsing a `.nam`
+    /// file, not from building the variant.
+    #[non_exhaustive]
     Named {
         /// Activation name, e.g. `"Tanh"`, `"ReLU"`, `"LeakyReLU"`.
         name: String,
@@ -74,8 +83,14 @@ pub const DEFAULT_SAMPLE_RATE: f64 = 48_000.0;
 /// A parsed `.nam` model file.
 ///
 /// This is the *file representation* — the raw config + flat weight blob. To run
-/// inference, build a [`crate::WaveNet`] from it.
+/// inference, build a [`crate::Model`] from it with
+/// [`Model::from_nam`](crate::Model::from_nam).
+///
+/// `#[non_exhaustive]` so a new field doesn't break downstream code: get one from a
+/// loader such as [`NamModel::from_file`], not from a struct literal, and end a
+/// pattern on it in `..`. The same holds for every config struct it contains.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct NamModel {
     /// The `.nam` format version the file declares, as written (e.g. `"0.5.4"`).
     ///
@@ -100,7 +115,11 @@ pub struct NamModel {
 }
 
 /// LSTM configuration (NAM `_export_config`).
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct LstmConfig {
     /// Input width (1 for mono amp models).
     pub input_size: usize,
@@ -112,7 +131,11 @@ pub struct LstmConfig {
 
 /// One entry in a [`SlimmableConfig`]: a complete standalone submodel plus the
 /// width-dial threshold at which it becomes active.
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct SlimmableSubmodel {
     /// Upper width-dial value this submodel covers (NAM Core `max_value`).
     pub max_value: f32,
@@ -122,14 +145,22 @@ pub struct SlimmableSubmodel {
 
 /// `SlimmableContainer` configuration: an ordered list of standalone submodels
 /// selected at runtime by a width dial. The container holds no weights of its own.
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct SlimmableConfig {
     /// Submodels in ascending `max_value` order; the last is the full-width model.
     pub submodels: Vec<SlimmableSubmodel>,
 }
 
 /// Architecture-specific configuration, tagged by `NamModel.architecture`.
+///
+/// `#[non_exhaustive]` so a new architecture doesn't break downstream `match`es:
+/// give a `match` on it a wildcard arm.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ModelConfig {
     /// WaveNet: a stack of dilated-convolution layer-arrays. Runnable via
     /// [`crate::WaveNet`].
@@ -661,7 +692,11 @@ impl NamModel {
 }
 
 /// Activation gating mode for a WaveNet layer (NAMCore `GatingMode`).
+///
+/// `#[non_exhaustive]` so a new mode doesn't break downstream `match`es: give a
+/// `match` on it a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GatingMode {
     /// No gating: `out = activation(z)`.
     None,
@@ -685,7 +720,11 @@ impl GatingMode {
 
 /// A layer's residual 1×1 (`layer1x1`): maps the activated bottleneck back to
 /// `channels`. Active by default (the A1 `_1x1`).
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Layer1x1Config {
     /// Whether the 1×1 is present (inactive ⇒ identity residual, needs bottleneck==channels).
     pub active: bool,
@@ -718,7 +757,11 @@ impl Layer1x1Config {
 /// A layer's head 1×1 (`head1x1`): an optional 1×1 producing this layer's head
 /// contribution. Inactive by default (then the head contribution is the activated
 /// bottleneck directly).
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Head1x1Config {
     /// Whether the head 1×1 is present.
     pub active: bool,
@@ -747,7 +790,11 @@ impl Head1x1Config {
 
 /// One FiLM block (`*_pre_film` / `*_post_film`): conditions a scale (+ optional
 /// shift) from the conditioning signal. Absent or `false` ⇒ inactive.
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FilmConfig {
     /// Whether this FiLM site is applied.
     pub active: bool,
@@ -780,7 +827,11 @@ impl FilmConfig {
 
 /// Post-stack head (`config.head`): a stack of `activation → Conv1D` applied after
 /// the layer-arrays. `None` for A1 / current A2 defaults.
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PostStackHeadConfig {
     /// Hidden channel count between head convs.
     pub channels: usize,
@@ -794,7 +845,11 @@ pub struct PostStackHeadConfig {
 
 /// WaveNet configuration: layer-arrays, optional post-stack head + condition DSP,
 /// and the output scale. Per-layer quantities are normalized into `Vec`s.
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct WaveNetConfig {
     /// One config per layer-array.
     pub layers: Vec<LayerArrayConfig>,
@@ -888,7 +943,11 @@ impl RawWaveNetConfig {
 /// quantity is a `Vec` of length `dilations.len()`. Built from the on-disk JSON by
 /// the internal `RawLayerArrayConfig::normalize`; A1 files fill the A2 fields with
 /// defaults.
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LayerArrayConfig {
     /// Input channels into the array (1 for the first array).
     pub input_size: usize,
@@ -948,8 +1007,8 @@ impl LayerArrayConfig {
     /// guards that they are all equal before building (mixed modes are an
     /// `UnsupportedFeature`). This accessor encapsulates that post-guard invariant
     /// — the single uniform mode — instead of indexing `gating_modes[0]` at each use
-    /// site (which would panic on a directly-constructed empty-vec config, since the
-    /// struct is `pub`). Returns [`GatingMode::None`] for an empty list.
+    /// site (which would panic on a config whose `gating_modes` a caller has emptied,
+    /// since the field is `pub`). Returns [`GatingMode::None`] for an empty list.
     pub fn gating_mode(&self) -> GatingMode {
         self.gating_modes
             .first()

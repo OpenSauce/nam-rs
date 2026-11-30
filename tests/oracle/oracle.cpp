@@ -1,5 +1,6 @@
 // tests/oracle/oracle.cpp
 // Usage: oracle <model.nam> <input.json> <output.json>
+//        oracle --prewarm-samples <model.nam>
 // Reads input.json (a flat JSON array of numbers), runs the model after a fresh
 // Reset, writes output.json (a flat JSON array). NAM_SAMPLE is double by default in
 // NAMCore.
@@ -11,7 +12,11 @@
 // generated this way; compare steady state only.
 //
 // Set NAM_ORACLE_ZERO_INIT=1 to switch prewarm off and get zero-init streaming, which
-// matches nam-rs from the first sample.
+// matches nam-rs from the first sample. A prewarmed run matches nam-rs from the first
+// sample too, once nam-rs has called Model::prewarm().
+//
+// The second form prints the model's GetPrewarmSamples() (a single integer) to stdout
+// and exits: the reference for nam-rs's Model::prewarm_samples().
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -47,9 +52,21 @@ static std::vector<double> parse_json_array(const std::string& text)
 
 int main(int argc, char** argv)
 {
+  if (argc == 3 && std::string(argv[1]) == "--prewarm-samples")
+  {
+    try
+    {
+      std::unique_ptr<nam::DSP> model = nam::get_dsp(std::filesystem::path(argv[2]));
+      if (!model) { std::fprintf(stderr, "get_dsp returned null\n"); return 1; }
+      std::printf("%d\n", model->GetPrewarmSamples());
+    }
+    catch (const std::exception& e) { std::fprintf(stderr, "get_dsp failed: %s\n", e.what()); return 1; }
+    return 0;
+  }
   if (argc != 4)
   {
     std::fprintf(stderr, "usage: %s <model.nam> <input.json> <output.json>\n", argv[0]);
+    std::fprintf(stderr, "       %s --prewarm-samples <model.nam>\n", argv[0]);
     return 2;
   }
 

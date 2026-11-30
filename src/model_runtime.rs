@@ -9,8 +9,9 @@ use crate::wavenet::WaveNet;
 /// A runnable NAM model of any supported architecture.
 ///
 /// Build with [`Model::from_nam`]; then call [`Model::process_buffer`] on the audio
-/// thread. `#[non_exhaustive]` so future architectures don't break downstream
-/// `match`es.
+/// thread. The model comes back prewarmed (settled against silence), as it does from
+/// NAM Core, and [`Model::reset`] returns it to that state. `#[non_exhaustive]` so
+/// future architectures don't break downstream `match`es.
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum Model {
@@ -31,6 +32,9 @@ pub enum Model {
 /// streaming state, so switching mid-stream leaves a short warmup transient on the
 /// newly-selected submodel (NAM Core behaves the same; it does not cross-feed the
 /// inactive submodels). The container itself holds no weights and does no DSP.
+///
+/// [`Model::from_nam`] and [`Model::reset`] settle every submodel, not only the
+/// active one, so the first switch to each one lands on an already settled submodel.
 #[derive(Debug)]
 pub struct Slimmable {
     submodels: Vec<Model>,
@@ -78,7 +82,50 @@ impl Slimmable {
 
 impl Model {
     /// Build the runtime matching `model.architecture`. All allocation happens here.
+    ///
+    /// The model comes back **prewarmed**: settled against silence, so its first
+    /// output samples are already what the model produces once it has been running,
+    /// and match NAM Core from the first sample. NAM Core's `Reset()` does the same.
+    /// See [`Model::prewarm`] for what that means and why it matters. Every submodel
+    /// of a [`Slimmable`] container is settled, not only the active one.
+    ///
+    /// Settling runs the forward pass over [`prewarm_samples`](Self::prewarm_samples)
+    /// samples of silence, once, here. The settled state is kept, so
+    /// [`Model::reset`] can return to it without running the model again.
+    ///
+    /// For a model that starts from zero-filled history instead, as every model did
+    /// up to and including 0.4.1, use [`Model::from_nam_without_prewarm`].
     pub fn from_nam(model: &NamModel) -> Result<Self, Error> {
+        let mut built = Self::build(model)?;
+        built.settle();
+        Ok(built)
+    }
+
+    /// Build the runtime like [`Model::from_nam`], but leave it **un-prewarmed**: at
+    /// its zero-filled starting state (for an LSTM, the initial hidden and cell state
+    /// stored in the file).
+    ///
+    /// This is what `from_nam` returned up to and including 0.4.1, and what NAM Core
+    /// gives with prewarm switched off. The model's opening samples are then a
+    /// startup transient: [`receptive_field`](Self::receptive_field) samples for a
+    /// WaveNet, and up to about half a second for an LSTM whose stored initial state
+    /// is not already settled. Reach for it when you need output identical to 0.4.1,
+    /// or when you are comparing against a reference that starts from zero history.
+    ///
+    /// Its counterpart for resetting is [`Model::reset_without_prewarm`]. The settled
+    /// state is still worked out here, so [`Model::reset`] and [`Model::prewarm`]
+    /// remain available and cost the same as on any other model.
+    pub fn from_nam_without_prewarm(model: &NamModel) -> Result<Self, Error> {
+        let mut built = Self::build(model)?;
+        built.settle();
+        built.reset_without_prewarm();
+        Ok(built)
+    }
+
+    /// Build the runtime at its zero-filled starting state, with no settled state
+    /// captured yet. A container's submodels are built the same way; [`Model::settle`]
+    /// then settles each of them.
+    fn build(model: &NamModel) -> Result<Self, Error> {
         match &model.config {
             ModelConfig::WaveNet(_) => Ok(Model::WaveNet(Box::new(WaveNet::new(model)?))),
             ModelConfig::Lstm(_) => Ok(Model::Lstm(Lstm::new(model)?)),
@@ -89,7 +136,7 @@ impl Model {
                 let mut submodels = Vec::with_capacity(cfg.submodels.len());
                 let mut max_values = Vec::with_capacity(cfg.submodels.len());
                 for sm in &cfg.submodels {
-                    submodels.push(Model::from_nam(&sm.model)?);
+                    submodels.push(Model::build(&sm.model)?);
                     max_values.push(sm.max_value);
                 }
                 let active = submodels.len() - 1; // default = full
@@ -106,16 +153,52 @@ impl Model {
         }
     }
 
+    /// Prewarm, remember the result as the settled state, and start from it.
+    ///
+    /// Ending on `restore_settled` rather than on the prewarm itself makes "a fresh
+    /// model" and "a reset model" the same state by construction, write cursors
+    /// included.
+    fn settle(&mut self) {
+        match self {
+            Model::Slimmable(s) => s.submodels.iter_mut().for_each(Model::settle),
+            Model::WaveNet(_) | Model::Lstm(_) => {
+                self.prewarm();
+                self.capture_settled();
+                self.restore_settled();
+            }
+        }
+    }
+
+    /// Remember the current state as the settled state. Allocates (construction only).
+    pub(crate) fn capture_settled(&mut self) {
+        match self {
+            Model::WaveNet(w) => w.capture_settled(),
+            Model::Lstm(l) => l.capture_settled(),
+            Model::Slimmable(s) => s.submodels.iter_mut().for_each(Model::capture_settled),
+        }
+    }
+
+    /// Return to the settled state. Allocation-free.
+    pub(crate) fn restore_settled(&mut self) {
+        match self {
+            Model::WaveNet(w) => w.restore_settled(),
+            Model::Lstm(l) => l.restore_settled(),
+            Model::Slimmable(s) => s.submodels.iter_mut().for_each(Model::restore_settled),
+        }
+    }
+
     /// Build a model for use as a nested `condition_dsp`, where a WaveNet may emit
     /// more than one output channel (its N rows feed the parent arrays' conditioning).
-    /// Only WaveNet has a multi-channel output path; LSTM/Slimmable are always mono,
-    /// so they fall back to [`Model::from_nam`].
+    /// Only WaveNet has a multi-channel output path; LSTM/Slimmable are always mono.
+    ///
+    /// The nested model is built raw, never prewarmed on its own: it is settled, and
+    /// its settled state captured, as part of the WaveNet that owns it.
     pub(crate) fn from_nam_conditioning(model: &NamModel) -> Result<Self, Error> {
         match &model.config {
             ModelConfig::WaveNet(_) => {
                 Ok(Model::WaveNet(Box::new(WaveNet::new_conditioning(model)?)))
             }
-            _ => Model::from_nam(model),
+            _ => Model::build(model),
         }
     }
 
@@ -137,15 +220,101 @@ impl Model {
         }
     }
 
-    /// Reset all internal state to the model's initial conditions.
+    /// Return the model to the state [`Model::from_nam`] built it in: prewarmed,
+    /// settled against silence. Bit for bit, the result is a freshly built model.
+    ///
+    /// This restores a copy of the settled state that was captured at construction.
+    /// It does not push the silence through the model again, so it costs a few copies
+    /// rather than a prewarm: no forward pass, no allocation, no locks. It is safe to
+    /// call on the audio thread.
+    ///
+    /// For a [`Slimmable`] container it restores every submodel and leaves the active
+    /// selection where it is, so a later [`Slimmable::select`] cannot surface stale
+    /// state from a previously active submodel.
+    ///
+    /// To go back to the zero-filled starting state instead, use
+    /// [`Model::reset_without_prewarm`].
+    ///
+    /// One exception on cost: a `Model` assembled by hand around a raw
+    /// [`WaveNet::new`] or [`Lstm::new`] has no captured state, so `reset` has to
+    /// clear it and run the prewarm again. That is still allocation-free, but it is a
+    /// full forward pass over [`prewarm_samples`](Self::prewarm_samples) samples.
     pub fn reset(&mut self) {
+        // Every submodel of a container: iterating a `Vec` allocates nothing.
+        self.restore_settled();
+    }
+
+    /// Return the model to its zero-filled starting state, **without** prewarming:
+    /// the state [`Model::from_nam_without_prewarm`] builds, and what `reset` did up
+    /// to and including 0.4.1.
+    ///
+    /// The samples that follow are a startup transient again, exactly as on a model
+    /// built without prewarm. For a [`Slimmable`] container this resets every
+    /// submodel and leaves the active selection where it is. Allocation-free, and
+    /// safe to call on the audio thread.
+    pub fn reset_without_prewarm(&mut self) {
         match self {
             Model::WaveNet(w) => w.reset(),
             Model::Lstm(l) => l.reset(),
-            // Reset EVERY submodel: `reset` is a full clean slate, and a later
-            // `select` must not surface stale state from a previously-active submodel.
-            // Iterating a `Vec` allocates nothing, so this stays real-time-safe.
-            Model::Slimmable(s) => s.submodels.iter_mut().for_each(Model::reset),
+            Model::Slimmable(s) => s
+                .submodels
+                .iter_mut()
+                .for_each(Model::reset_without_prewarm),
+        }
+    }
+
+    /// Settle the model against silence, so the samples that follow are not a startup
+    /// transient.
+    ///
+    /// **You rarely need to call this.** [`Model::from_nam`] returns a prewarmed model
+    /// and [`Model::reset`] restores that state. It is here for the opt-out path,
+    /// after [`Model::from_nam_without_prewarm`] or [`Model::reset_without_prewarm`].
+    ///
+    /// What it is for: a model that starts from zero-filled history is not at rest.
+    /// The network's biases mean that silence does not leave its state at zero, so
+    /// until such a model has run for a while its output differs, audibly, from what
+    /// the same model produces once it has been running. `prewarm` pushes
+    /// [`prewarm_samples`](Self::prewarm_samples) zeros through the model and discards
+    /// the output, which is what NAM Core does on `Reset()`.
+    ///
+    /// `prewarm` does not reset first. It pushes silence from whatever state the
+    /// model is in. On a model that is already settled it changes nothing, so a host
+    /// that pre-rolls silence itself is unaffected.
+    ///
+    /// A [`Slimmable`] container prewarms **every** submodel, each with its own
+    /// length, not only the active one.
+    ///
+    /// It allocates nothing, but it is a setup call and not one for the audio thread:
+    /// it runs the full forward pass over `prewarm_samples()` samples, which for an
+    /// LSTM is half a second of audio.
+    pub fn prewarm(&mut self) {
+        match self {
+            Model::WaveNet(w) => w.prewarm(),
+            Model::Lstm(l) => l.prewarm(),
+            Model::Slimmable(s) => s.submodels.iter_mut().for_each(Model::prewarm),
+        }
+    }
+
+    /// How many samples of silence it takes to settle the model: what
+    /// [`Model::from_nam`] runs once at construction and what
+    /// [`prewarm`](Self::prewarm) pushes. Follows NAM Core's `GetPrewarmSamples()`:
+    ///
+    /// - **WaveNet:** its [`receptive_field`](Self::receptive_field). (Longer when a
+    ///   nested `condition_dsp` needs more than its own receptive field to settle.)
+    /// - **LSTM:** half a second at [`expected_sample_rate`](Self::expected_sample_rate),
+    ///   so `24000` at 48 kHz. A file with no `sample_rate` counts as 48 kHz, where NAM
+    ///   Core, not knowing the rate, settles for a single buffer.
+    /// - **[`Slimmable`]:** the active submodel's length. `prewarm` itself settles
+    ///   every submodel, each with its own length.
+    ///
+    /// Use this, not [`receptive_field`](Self::receptive_field), if you push the
+    /// silence yourself: the receptive field of an LSTM is `0`, but it still needs
+    /// settling.
+    pub fn prewarm_samples(&self) -> usize {
+        match self {
+            Model::WaveNet(w) => w.prewarm_samples(),
+            Model::Lstm(l) => l.prewarm_samples(),
+            Model::Slimmable(s) => s.submodels[s.active].prewarm_samples(),
         }
     }
 
@@ -197,10 +366,18 @@ impl Model {
 
     /// The model's processing latency in samples.
     ///
-    /// For WaveNet this is the receptive field: the first this-many output samples
-    /// of a fresh (or freshly [`reset`](Self::reset)) model are a startup transient
-    /// computed against zero history. A host can report it as plugin latency and/or
-    /// discard that many leading samples. LSTM has no warmup, so this is `0`.
+    /// For WaveNet this is the receptive field: how many past samples the output
+    /// depends on. A host can report it as plugin latency.
+    ///
+    /// A model from [`Model::from_nam`], or after [`reset`](Self::reset), is already
+    /// settled and has no startup transient. On a model that was **not** prewarmed
+    /// ([`Model::from_nam_without_prewarm`], [`Model::reset_without_prewarm`]) the
+    /// first this-many output samples are that transient, computed against zero
+    /// history.
+    ///
+    /// An LSTM has no receptive field, so this is `0`. That does **not** mean an LSTM
+    /// needs no settling: its recurrent state has to settle too, and the length of
+    /// that is [`prewarm_samples`](Self::prewarm_samples), not this.
     pub fn receptive_field(&self) -> usize {
         match self {
             Model::WaveNet(w) => w.receptive_field(),
@@ -322,7 +499,7 @@ mod tests {
 
     #[test]
     fn receptive_field_zero_for_lstm_warmup_for_wavenet() {
-        // TINY_WAVENET: kernel 1, dilation 1 -> rf = 1. LSTM has no warmup -> 0.
+        // TINY_WAVENET: kernel 1, dilation 1 -> rf = 1. LSTM has no receptive field -> 0.
         let wn = Model::from_nam(&NamModel::from_json_str(TINY_WAVENET).unwrap()).unwrap();
         assert_eq!(wn.receptive_field(), 1);
         let lstm = Model::from_nam(&NamModel::from_json_str(TINY_LSTM).unwrap()).unwrap();
@@ -330,9 +507,135 @@ mod tests {
     }
 
     #[test]
+    fn prewarm_samples_is_receptive_field_for_wavenet_and_half_a_second_for_lstm() {
+        let wn = Model::from_nam(&NamModel::from_json_str(TINY_WAVENET).unwrap()).unwrap();
+        assert_eq!(wn.prewarm_samples(), wn.receptive_field());
+
+        // An LSTM's receptive field is 0, but its prewarm length is not. No
+        // `sample_rate` in the file -> the 48 kHz default -> 24000.
+        let lstm = Model::from_nam(&NamModel::from_json_str(TINY_LSTM).unwrap()).unwrap();
+        assert_eq!(lstm.receptive_field(), 0);
+        assert_eq!(lstm.prewarm_samples(), 24_000);
+
+        // 44.1 kHz -> 22050.
+        let lstm =
+            Model::from_nam(&NamModel::from_json_str(TINY_LSTM_WITH_METADATA).unwrap()).unwrap();
+        assert_eq!(lstm.prewarm_samples(), 22_050);
+    }
+
+    #[test]
+    fn slimmable_prewarm_samples_follow_the_active_submodel() {
+        // slimmable_container.nam: an LSTM, then two WaveNets. Each submodel reports
+        // its own length; the counts themselves are pinned against NAM Core in
+        // tests/prewarm.rs.
+        let mut model = container();
+        let mut seen = Vec::new();
+        for i in 0..3 {
+            model.as_slimmable_mut().unwrap().select(i);
+            let s = model.as_slimmable().unwrap();
+            assert_eq!(
+                model.prewarm_samples(),
+                s.submodels[i].prewarm_samples(),
+                "submodel {i}"
+            );
+            seen.push(model.prewarm_samples());
+        }
+        assert_eq!(seen[0], 24_000, "LSTM submodel at 48 kHz");
+        assert!(seen[1] != seen[2], "the two WaveNets differ in depth");
+    }
+
+    fn reference_nam() -> NamModel {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference.nam");
+        NamModel::from_json_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn run64(m: &mut Model) -> Vec<f32> {
+        let mut buf = vec![0.25_f32; 64];
+        m.process_buffer(&mut buf);
+        buf
+    }
+
+    #[test]
+    fn from_nam_and_reset_yield_the_settled_state() {
+        // The settled state is "the zero-filled state, then prewarm": derive it from
+        // the opt-out constructor plus an explicit prewarm, and require `from_nam`
+        // and `reset` to land on exactly that.
+        let nam = reference_nam();
+        let mut by_hand = Model::from_nam_without_prewarm(&nam).unwrap();
+        by_hand.prewarm();
+        let settled = run64(&mut by_hand);
+
+        let mut model = Model::from_nam(&nam).unwrap();
+        assert_eq!(run64(&mut model), settled, "from_nam must prewarm");
+
+        model.reset();
+        assert_eq!(
+            run64(&mut model),
+            settled,
+            "reset must restore the settled state"
+        );
+    }
+
+    #[test]
+    fn without_prewarm_paths_yield_the_zero_filled_state() {
+        // The zero-filled state is what the raw constructor starts from, which is
+        // what `from_nam` wrapped before it prewarmed.
+        let nam = reference_nam();
+        let mut zero = vec![0.25_f32; 64];
+        WaveNet::new(&nam).unwrap().process_buffer(&mut zero);
+
+        let mut cold = Model::from_nam_without_prewarm(&nam).unwrap();
+        assert_eq!(
+            run64(&mut cold),
+            zero,
+            "from_nam_without_prewarm must not prewarm"
+        );
+        cold.reset_without_prewarm();
+        assert_eq!(
+            run64(&mut cold),
+            zero,
+            "reset_without_prewarm must not prewarm"
+        );
+
+        // The two starting states differ, so the tests above are not vacuous.
+        assert_ne!(run64(&mut Model::from_nam(&nam).unwrap()), zero);
+
+        // Either reset works on a model from either constructor.
+        let mut model = Model::from_nam(&nam).unwrap();
+        model.reset_without_prewarm();
+        assert_eq!(run64(&mut model), zero);
+        cold.reset();
+        assert_eq!(run64(&mut cold), run64(&mut Model::from_nam(&nam).unwrap()));
+    }
+
+    #[test]
+    fn reset_settles_a_model_assembled_around_a_raw_constructor() {
+        // `Model`'s variants are public, so a caller can wrap a raw `WaveNet::new` or
+        // `Lstm::new` without going through `from_nam`. Such a model has no captured
+        // settled state; `reset` must still end up settled, not silently do nothing.
+        let nam = reference_nam();
+        let settled = run64(&mut Model::from_nam(&nam).unwrap());
+        let mut wrapped = Model::WaveNet(Box::new(WaveNet::new(&nam).unwrap()));
+        run64(&mut wrapped);
+        wrapped.reset();
+        assert_eq!(run64(&mut wrapped), settled);
+
+        let lstm = NamModel::from_json_str(TINY_LSTM).unwrap();
+        let settled = run64(&mut Model::from_nam(&lstm).unwrap());
+        let mut wrapped = Model::Lstm(Lstm::new(&lstm).unwrap());
+        run64(&mut wrapped);
+        wrapped.reset();
+        assert_eq!(run64(&mut wrapped), settled);
+    }
+
+    #[test]
     fn from_nam_builds_lstm() {
         let m = NamModel::from_json_str(TINY_LSTM).unwrap();
-        let mut model = Model::from_nam(&m).unwrap();
+        assert!(matches!(Model::from_nam(&m).unwrap(), Model::Lstm(_)));
+        // The hand-derived number below is the first step from the file's initial
+        // state, so it needs the model un-prewarmed.
+        let mut model = Model::from_nam_without_prewarm(&m).unwrap();
         assert!(matches!(model, Model::Lstm(_)));
         let mut buf = [0.5_f32];
         model.process_buffer(&mut buf);

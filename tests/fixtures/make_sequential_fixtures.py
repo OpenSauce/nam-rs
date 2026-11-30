@@ -30,13 +30,35 @@ from the state its file stores).
 NAM Core prewarms a Sequential as a chain: silence through all the children in
 series, for the sum of their own prewarm lengths rounded up to a whole number of
 buffers. The harness resets a model with one buffer as long as the input, 2048
-samples here, so every chain below has run long enough to settle all the way down:
-a later child has had its history filled with the settled output of the one before
-it. A host with a shorter buffer gets a NAM Core start that depends on that buffer.
-nam-rs always starts from the settled state, which is the one these files record.
+samples for the five above, so each of those chains has run long enough to settle all
+the way down: a later child has had its history filled with the settled output of the
+one before it. A host with a shorter buffer gets a NAM Core start that depends on
+that buffer. nam-rs always starts from the settled state, which is the one those
+files record.
 
-Every child states the same `sample_rate`: NAM Core refuses a chain whose rates
-differ, and its Linear refuses to run at an unknown one.
+* `sequential_standard_linear_long.nam` — `reference_standard.nam`, then
+  `linear_long.nam`: the chain at the size a real one has, NAM's standard WaveNet
+  (prewarm 4093) followed by a 6000-tap impulse response. Here the buffer decides.
+  The chain needs 4092 + 5999 samples of silence to settle, and NAM Core pushes 4093
+  rounded up to a whole buffer. It gets two outputs, both on `input_namcore_a2.json`:
+
+  * `expected_sequential_standard_linear_long.json`, from a run on all 12288
+    samples. One buffer of that length is more than the chain needs, so this is the
+    settled start, and the reference for nam-rs. Only the first 4096 samples of the
+    output are kept: the two starts differ for about 3400 samples and no longer, and
+    the rest is 120 kB that would show nothing more. (Running the oracle on a
+    4096-sample input would not give this file. That is a 4096-sample buffer, which
+    does not settle the chain.)
+  * `expected_sequential_standard_linear_long_buffer_2048.json`, on the first 2048
+    samples. That is the buffer the NAM plugin resets a model with as it loads one.
+    NAM Core pushes 4096 samples of silence, and starts with the end of the
+    WaveNet's startup transient still in the impulse response's history. nam-rs
+    does not match this one, and `tests/prewarm.rs` holds it to that.
+
+Every child that states a `sample_rate` states the same one: NAM Core refuses a chain
+whose rates differ, and its Linear refuses to run at an unknown one.
+`reference_standard.nam` states none, which matches anything. An LSTM child always
+states its rate, because the length of its prewarm follows from it.
 
 Run from the repo root after building the oracle (tests/oracle/build.sh):
     python3 tests/fixtures/make_sequential_fixtures.py
@@ -91,6 +113,18 @@ CASES = [
 # The cases that are also oracled with prewarm off.
 ZERO_INIT = ["sequential_wavenet_linear", "sequential_unsettled"]
 
+# The chain at realistic size: (name, children, existing input). Oracled on the whole
+# input, and again on its first SHORT_BUFFER samples: the harness resets a model with
+# one buffer as long as its input, so the length of the input is the buffer size. Of
+# the long run, the first SETTLED_KEPT samples of output are written.
+REALISTIC = (
+    "sequential_standard_linear_long",
+    ["reference_standard.nam", "linear_long.nam"],
+    "input_namcore_a2.json",
+)
+SHORT_BUFFER = 2048
+SETTLED_KEPT = 4096
+
 
 def wrapper(architecture, config, with_rate=True):
     """A model that holds other models and has no weights of its own."""
@@ -104,7 +138,9 @@ def child(spec):
     if isinstance(spec, str):
         with open(os.path.join(HERE, spec)) as f:
             model = json.load(f)
-        assert model["sample_rate"] == SAMPLE_RATE, spec
+        rate = model.get("sample_rate")
+        # A rate that is not stated matches anything, but an LSTM has to state its.
+        assert rate == SAMPLE_RATE or (rate is None and model["architecture"] != "LSTM"), spec
         return model
     kind, parts = spec
     if kind == "sequential":
@@ -134,6 +170,24 @@ def main():
             with open(os.path.join(HERE, f"expected_{name}_zero_init.json"), "w") as f:
                 json.dump(expected, f)
             print(f"{name}.nam: oracled {len(expected)} zero-init samples on {input_file}")
+
+    name, children, input_file = REALISTIC
+    path = os.path.join(HERE, f"{name}.nam")
+    with open(path, "w") as f:
+        json.dump(sequential(children), f)
+    with open(os.path.join(HERE, input_file)) as f:
+        signal = json.load(f)
+    for buffer, kept, suffix in [
+        (len(signal), SETTLED_KEPT, ""),
+        (SHORT_BUFFER, SHORT_BUFFER, f"_buffer_{SHORT_BUFFER}"),
+    ]:
+        expected = run_oracle(path, signal[:buffer])[:kept]
+        with open(os.path.join(HERE, f"expected_{name}{suffix}.json"), "w") as f:
+            json.dump(expected, f)
+        print(
+            f"{name}.nam: oracled on {buffer} samples of {input_file} in one buffer, "
+            f"kept the first {len(expected)}"
+        )
 
 
 if __name__ == "__main__":

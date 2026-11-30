@@ -217,12 +217,13 @@ impl Model {
     /// See [`Model::prewarm`] for what that means and why it matters. Every submodel
     /// of a [`Slimmable`] container is settled, not only the active one. A
     /// [`Sequential`] chain is settled as a chain, the silence passing through its
-    /// children in series.
+    /// children in series, and it matches NAM Core where NAM Core is settled too,
+    /// which takes a host buffer long enough: see "The reference for a chain" on
+    /// [`Sequential`].
     ///
     /// Settling runs the forward pass over [`prewarm_samples`](Self::prewarm_samples)
-    /// samples of silence, once, here (a [`Sequential`] over its receptive field as
-    /// well). The settled state is kept, so [`Model::reset`] can return to it
-    /// without running the model again.
+    /// samples of silence, once, here. The settled state is kept, so
+    /// [`Model::reset`] can return to it without running the model again.
     ///
     /// For a model that starts from zero-filled history instead, as every model did
     /// up to and including 0.4.1, use [`Model::from_nam_without_prewarm`].
@@ -244,6 +245,12 @@ impl Model {
     /// or when you are comparing against a reference that starts from zero history.
     /// (A Linear has nothing to prewarm, so for one this is the same model as
     /// `from_nam`.)
+    ///
+    /// Pushing [`prewarm_samples`](Self::prewarm_samples) samples of silence through
+    /// the model built here gives the model `from_nam` builds, on every
+    /// architecture. For a [`Sequential`] a shorter run is also how to get the start
+    /// a NAM Core host with a short buffer gives, where that is what is wanted: see
+    /// "The reference for a chain" on that type.
     ///
     /// Its counterpart for resetting is [`Model::reset_without_prewarm`]. The settled
     /// state is still worked out here, so [`Model::reset`] and [`Model::prewarm`]
@@ -453,13 +460,12 @@ impl Model {
     /// A [`Slimmable`] container prewarms **every** submodel, each with its own
     /// length, not only the active one.
     ///
-    /// A [`Sequential`] pushes the silence through its children in series, and for
-    /// longer: `prewarm_samples()` plus [`receptive_field`](Self::receptive_field)
-    /// zeros. A child further down the chain is not fed silence but the resting
-    /// output of the child before it, so its history has to fill with that as well.
-    /// NAM Core stops at `prewarm_samples()`, rounded up to a whole buffer, which
-    /// leaves where its chain starts depending on the buffer size; see
-    /// [`Sequential`].
+    /// A [`Sequential`] pushes the silence through its children in series. Its
+    /// `prewarm_samples()` is longer than NAM Core's count for the chain, by the
+    /// chain's [`receptive_field`](Self::receptive_field): a child further down the
+    /// chain is not fed silence but the resting output of the child before it, so
+    /// its history has to fill with that as well. NAM Core stops short of that
+    /// unless the host's buffer is long enough; see [`Sequential`].
     ///
     /// It allocates nothing, but it is a setup call and not one for the audio thread:
     /// it runs the full forward pass over `prewarm_samples()` samples, which for an
@@ -477,7 +483,10 @@ impl Model {
 
     /// How many samples of silence it takes to settle the model: what
     /// [`Model::from_nam`] runs once at construction and what
-    /// [`prewarm`](Self::prewarm) pushes. Follows NAM Core's `GetPrewarmSamples()`:
+    /// [`prewarm`](Self::prewarm) pushes. A model from
+    /// [`Model::from_nam_without_prewarm`] that is then fed this much silence is the
+    /// model `from_nam` returns. It is NAM Core's `GetPrewarmSamples()`, but for the
+    /// two cases marked:
     ///
     /// - **WaveNet:** its [`receptive_field`](Self::receptive_field). (Not when a
     ///   nested `condition_dsp` settles in more or fewer samples than its own
@@ -490,15 +499,16 @@ impl Model {
     ///   settled from the start.
     /// - **[`Slimmable`]:** the active submodel's length. `prewarm` itself settles
     ///   every submodel, each with its own length.
-    /// - **[`Sequential`]:** the sum of its children's lengths. This one is NAM
-    ///   Core's figure and not the whole of what the chain needs: `from_nam` and
-    ///   `prewarm` run the chain for this plus its
-    ///   [`receptive_field`](Self::receptive_field), so that each child's history
-    ///   fills with the resting output of the child before it.
+    /// - **[`Sequential`]:** what its children need for their own state, added up,
+    ///   plus the chain's [`receptive_field`](Self::receptive_field), so that each
+    ///   child's history fills with the resting output of the child before it. NAM
+    ///   Core reports the first part alone, which is this less the receptive field,
+    ///   and that much silence does not settle a chain: there the two differ, and
+    ///   [`Sequential`] says what follows from it.
     ///
     /// Use this, not [`receptive_field`](Self::receptive_field), if you push the
     /// silence yourself: the receptive field of an LSTM is `0`, but it still needs
-    /// settling. For a [`Sequential`] push both, one after the other.
+    /// settling.
     pub fn prewarm_samples(&self) -> usize {
         match self {
             Model::WaveNet(w) => w.prewarm_samples(),
@@ -506,6 +516,19 @@ impl Model {
             Model::Linear(l) => l.prewarm_samples(),
             Model::Slimmable(s) => s.submodels[s.active].prewarm_samples(),
             Model::Sequential(s) => s.prewarm_samples(),
+        }
+    }
+
+    /// How much silence this model's own state takes to settle, as NAM Core counts
+    /// it (`GetPrewarmSamples()`): [`prewarm_samples`](Self::prewarm_samples) for
+    /// every model but a [`Sequential`], whose `prewarm_samples` also covers its
+    /// receptive field. A chain sums this over its children, so that a chain nested
+    /// in a chain does not have its receptive field counted twice.
+    pub(crate) fn state_prewarm_samples(&self) -> usize {
+        match self {
+            Model::Sequential(s) => s.state_prewarm_samples(),
+            Model::Slimmable(s) => s.submodels[s.active].state_prewarm_samples(),
+            Model::WaveNet(_) | Model::Lstm(_) | Model::Linear(_) => self.prewarm_samples(),
         }
     }
 

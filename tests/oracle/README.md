@@ -111,4 +111,10 @@ The first holds NAM Core's verdict on each Sequential load rule, including the f
 loads and nam-rs refuses. The second pins a difference nam-rs keeps on purpose: NAM Core
 prewarms a Sequential for a length that depends on the buffer size it is reset with, so
 with a short buffer it does not start settled. If that test fails, NAM Core has changed
-how it settles a chain, and the "Settling" section on `Sequential` needs reading again.
+how it settles a chain, and "The reference for a chain" on `Sequential` needs reading
+again. The committed pair for `sequential_standard_linear_long.nam` holds the same
+difference at realistic size without the binary: if regenerating
+`expected_sequential_standard_linear_long_buffer_2048.json` brings it within the parity
+bounds of the settled file,
+`a_realistic_chain_starts_settled_where_namcore_reset_with_a_2048_buffer_does_not`
+says so.

@@ -1615,7 +1615,9 @@ fn a_long_chain_of_small_children_loads() {
     let chain = sequential(vec![averager; 2000]);
     let mut model = Model::from_nam(&parse(&chain)).expect("2000 children");
     assert_eq!(model.receptive_field(), 2001);
-    assert_eq!(model.prewarm_samples(), 0);
+    // None of them has state of its own to settle, so the chain's receptive field is
+    // the whole of its prewarm length.
+    assert_eq!(model.prewarm_samples(), 2001);
     // A steady input comes out as itself once it has passed through all of them.
     let mut io = vec![0.25_f32; 2100];
     model.process_buffer(&mut io);

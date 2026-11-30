@@ -114,6 +114,7 @@ MODELS = [
     "reference_standard.nam",
     "sequential_lstm_linear.nam",
     "sequential_nested.nam",
+    "sequential_standard_linear_long.nam",
     "sequential_three.nam",
     "sequential_unsettled.nam",
     "sequential_wavenet_linear.nam",

@@ -42,7 +42,7 @@ These files pin nam-rs to the reference NAM WaveNet forward pass.
 | `a2_head_dilation.nam`          | Self-generated synthetic A2, oracled by NAM Core v0.6.0: a 4-tap per-array head with `head_dilation=3`, channels=2. The only fixture that sets the key; its receptive field is 16, where the same head undilated gives 10. Needs an oracle that reads `head_dilation`, as v0.6.0 does: one that ignores the key writes the undilated output. |
 | `input_a2_*.json`               | Deterministic input (4096 samples) for each `a2_*.nam`. |
 | `expected_a2_*.json`            | NAMCore oracle output for each `a2_*.nam` (steady-state parity ≤1e-5). All v0.6.0 output at full f32 precision (9 significant digits). The six older cases were first generated on v0.5.3 at 6 significant digits, and v0.6.0 reproduced those files byte for byte; the two `a2_layer1x1_film_*` cases and `a2_head_dilation` have only ever been v0.6.0 output. |
-| `prewarm_samples.json`          | NAMCore v0.6.0 `GetPrewarmSamples()` for every fixture model nam-rs builds, and for each container submodel (`<file>#<index>`). Reference for `Model::prewarm_samples()` (`make_prewarm_fixtures.py`). One entry is a known difference: `lstm_unsettled_no_rate.nam` is 1 here and 24000 in nam-rs (see "An LSTM that states no sample rate" below). |
+| `prewarm_samples.json`          | NAMCore v0.6.0 `GetPrewarmSamples()` for every fixture model nam-rs builds, and for each container submodel (`<file>#<index>`). Reference for `Model::prewarm_samples()` (`make_prewarm_fixtures.py`). Two kinds of entry are a known difference, listed in `PREWARM_LENGTH_DIFFERENCES` in `tests/prewarm.rs`: `lstm_unsettled_no_rate.nam` is 1 here and 24000 in nam-rs (see "An LSTM that states no sample rate" below), and every `sequential_*.nam` is here less than nam-rs's figure by that chain's receptive field (see "Sequential fixtures" below). |
 | `expected_lstm_prewarmed.json`, `expected_lstm_standard_prewarmed.json` | NAMCore v0.6.0 **prewarmed** oracle output for the two LSTM models on their existing inputs (`make_prewarm_fixtures.py`). |
 | `lstm_unsettled.nam`            | `reference_lstm.nam` with its exported initial hidden/cell state overwritten, so it does not start settled (`make_prewarm_fixtures.py`). The stock LSTM files start settled, which makes prewarm a no-op on them; this one is 0.56 off without prewarm. |
 | `expected_lstm_unsettled_prewarmed.json` | NAMCore v0.6.0 prewarmed oracle output for `lstm_unsettled.nam` on `input_lstm.json`. |
@@ -58,6 +58,9 @@ These files pin nam-rs to the reference NAM WaveNet forward pass.
 | `expected_condition_dsp_linear.json` | NAM Core v0.6.0 oracle output for `condition_dsp_linear.nam` on `input.json`. |
 | `sequential_wavenet_linear.nam`, `sequential_lstm_linear.nam`, `sequential_three.nam`, `sequential_unsettled.nam`, `sequential_nested.nam` | Self-generated Sequential models (`make_sequential_fixtures.py`), each a wrapper around fixtures already here: `reference.nam` then `linear_short.nam`; `reference_lstm.nam` then `linear_short_bias.nam`; `reference.nam`, `reference_lstm.nam`, then `linear_short_bias.nam`, with no `sample_rate` on the wrapper; `lstm_unsettled.nam` then `linear_short_bias.nam`; and a container (`linear_short.nam` below 0.5, `reference.nam` above) then a Sequential of `linear_short_bias.nam` and `leaky_wavenet.nam`. |
 | `expected_sequential_*.json`    | NAM Core v0.6.0 oracle output for each, on `input.json` (`wavenet_linear`, `three`, `nested`) or `input_lstm.json` (`lstm_linear`, `unsettled`). |
+| `sequential_standard_linear_long.nam` | Self-generated (`make_sequential_fixtures.py`): `reference_standard.nam` then `linear_long.nam`, a chain at the size a real one has. Its prewarm length is 14,185 samples, of which NAM Core counts 4093. |
+| `expected_sequential_standard_linear_long.json` | NAM Core v0.6.0 oracle output for it, **settled**: run on all 12288 samples of `input_namcore_a2.json` in one buffer, the first 4096 samples of output kept. The reference for nam-rs. |
+| `expected_sequential_standard_linear_long_buffer_2048.json` | NAM Core v0.6.0 oracle output for it reset with a **2048-sample buffer**, the NAM plugin's: run on the first 2048 samples of the same input. NAM Core is not settled here, and nam-rs is held to *not* matching it. |
 | `expected_sequential_wavenet_linear_zero_init.json`, `expected_sequential_unsettled_zero_init.json` | NAM Core v0.6.0 oracle output for those two with prewarm **off**, on the same inputs. Reference for `Model::from_nam_without_prewarm` on a chain. |
 
 ## Linear fixtures
@@ -116,22 +119,63 @@ weights and reproduce exactly.
 
 **What the expected output says about how a chain starts.** NAM Core prewarms a
 Sequential as a chain, silence through every child in series, for the sum of the
-children's prewarm lengths rounded up to a whole number of buffers. The oracle harness
-resets a model with one buffer the length of the input, 2048 samples for all five, so
-NAM Core's prewarm ran for 2048 samples on the two chains without an LSTM and for
-24,576 on the three with one. That is long enough for every child of every chain to
-settle: beyond the sum of its children's prewarm lengths, the most any of these chains
-needs is about a hundred samples, to fill the histories of the children after the
-first. So these files record the settled start, which is the one nam-rs always gives. With a buffer shorter than the chain needs, NAM Core starts short of
-it: reset with 32 samples, `sequential_wavenet_linear.nam` opens `2.2e-2` away from
-what it gives here. `tests/prewarm.rs` pins that
+children's prewarm lengths rounded up to a whole number of buffers. That sum is what
+`prewarm_samples.json` holds for these files. It settles each child's own state, but a
+child behind another rests against that one's output, so its history has to fill with
+it too, and that takes the chain's receptive field more. nam-rs counts both:
+`Model::prewarm_samples()` on a chain is the figure in `prewarm_samples.json` plus
+`receptive_field()`, and that much silence is what settles one.
+
+The oracle harness resets a model with one buffer the length of the input, 2048 samples
+for the five small chains, so NAM Core's prewarm ran for 2048 samples on the two
+without an LSTM and for 24,576 on the three with one. That is long enough for every
+child of every one of them to settle: the longest of their receptive fields is 121
+samples. So those files record the settled start, which is the one nam-rs always gives.
+With a buffer shorter than the chain needs, NAM Core starts short of it: reset with 32
+samples, `sequential_wavenet_linear.nam` opens `2.2e-2` away from what it gives here.
+`tests/prewarm.rs` pins that
 (`namcore_starts_a_sequential_short_of_settled_on_a_short_buffer`) against the live
 binary.
 
+**The chain at realistic size.** On the small chains only a buffer far shorter than
+any host's shows the difference. `sequential_standard_linear_long.nam` is NAM's standard
+WaveNet (prewarm 4093) followed by a 6000-tap impulse response, and there an ordinary
+buffer does. The chain needs 4092 + 5999 samples of silence to settle. NAM Core pushes
+4093 rounded up to a whole buffer: 12288 samples when reset with one buffer of 12288,
+which settles it, and 4096 when reset with 2048, the buffer the NAM plugin resets a
+model with as it loads one, which does not. The two committed outputs are those two
+runs, on the same input. Over the first 2048 samples they are up to `4.4e-3` apart
+(signal peak `0.22`, error-to-signal ratio `6.4e-4`), and all but six of those samples
+are more than `1e-4` apart.
+
+nam-rs matches the settled one from the first sample (worst sample `2.0e-7`,
+error-to-signal ratio `3.8e-13`) and is held to being outside the parity bounds
+against the other
+(`a_realistic_chain_starts_settled_where_namcore_reset_with_a_2048_buffer_does_not`).
+The same test reproduces the 2048-buffer start in nam-rs, by building without prewarm
+and pushing 4096 samples of silence, which matches that output to `2.1e-7`; run on, it
+stays more than `1e-4` from the settled chain until sample 3436, about 70 ms, and
+comes back to it after that.
+
+Only the first 4096 samples of the settled run are committed, which covers that
+stretch. Regenerating the file needs the full 12288-sample run: a 4096-sample input
+would be a 4096-sample buffer, which does not settle the chain.
+
+The Python trainer agrees with the settled output. Its `main` branch (commit
+`c3eadd2`, run by hand, not part of this suite) pads a Sequential as a whole by its
+receptive field. On this chain its forward pass is within `4.0e-7` of NAM Core's
+settled run over all 12288 samples (error-to-signal ratio `8.4e-13`) and `4.4e-3` from
+the 2048-buffer one. Two things had to be adapted in memory for the trainer to load the
+file, neither of which changes what the model computes: `reference_standard.nam` is in
+the 0.5.x WaveNet layout, which the trainer's loader on `main` no longer reads, and it
+states no `sample_rate`, where the trainer wants every child of a Sequential to state
+the same one.
+
 `sequential_unsettled.nam` is the chain that needs its prewarm: its LSTM starts away
 from the settled state, and at rest it puts out a constant that is not zero, so the
-Linear behind it settles with that in its history and not with silence. Settling each child on
-its own and then running them in series is `6.8e-2` off this file's expected output.
+Linear behind it settles with that in its history and not with silence. Settling each
+child on its own and then running them in series is `6.8e-2` off this file's expected
+output.
 
 `sequential_three.nam` states no `sample_rate` on the wrapper. NAM Core then takes the
 rate from the children, which is what lets the oracle run it at all: its Linear refuses

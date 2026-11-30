@@ -87,12 +87,13 @@ pub enum Error {
     /// - The convolution history of all the file's WaveNets together, every
     ///   submodel, nested `condition_dsp` and child of a Sequential included, is
     ///   more than `2^26` values (256 MiB).
-    /// - A Sequential would take more than `2^20` samples of silence to settle: the
-    ///   sum of its children's prewarm lengths plus its receptive field
-    ///   ([`Model::receptive_field`](crate::Model::receptive_field)). Loading runs
-    ///   the whole chain over that many samples, so children that are each within
-    ///   their own limits can still add up to too much: three LSTMs at 768 kHz, or
-    ///   impulse responses of more than a million taps between them.
+    /// - A Sequential's prewarm length
+    ///   ([`Model::prewarm_samples`](crate::Model::prewarm_samples)) is more than
+    ///   `2^20` samples: what its children need for their own state, plus its
+    ///   receptive field. Loading runs the whole chain over that many samples, so
+    ///   children that are each within their own limits can still add up to too
+    ///   much: three LSTMs at 768 kHz, or impulse responses of more than a million
+    ///   taps between them.
     ///
     /// The model that is too large is never built: each check runs before that model
     /// allocates anything. What the loader had already built by then, a nested

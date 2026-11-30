@@ -38,6 +38,13 @@
 //!    both: over 109 captures the worst error-to-signal ratio is `2.5e-12` and the
 //!    worst sample is `1.3e-5` off. Enforced by `tests/parity.rs` and
 //!    `tests/prewarm.rs` against reference-generated fixtures.
+//!
+//!    For a Sequential "the reference" needs saying more exactly. It is the settled
+//!    chain: the Python trainer's forward pass, and NAM Core reset with a buffer at
+//!    least as long as the chain's [`Model::prewarm_samples`]. A NAM Core host with a
+//!    shorter buffer, the NAM plugin among them, does not start a chain settled, and
+//!    differs from this crate for about the chain's receptive field after a load or
+//!    a reset. [Prewarm and state](#prewarm-and-state) has the size of it.
 //! 2. **Real-time safety.** [`Model::process_buffer`] performs no heap allocation, no
 //!    locking and no system calls, on every architecture. All scratch buffers are
 //!    allocated in [`Model::from_nam`]. Enforced by `tests/rt_safety.rs`.
@@ -74,7 +81,8 @@
 //! chain is mono, as every model in this crate is. A Sequential is refused as a
 //! WaveNet's `condition_dsp`, with [`Error::UnsupportedFeature`]. And a container
 //! among its children runs its full submodel with no dial to turn, which is NAM
-//! Core's behaviour too. [`Sequential`] has the details, and how a chain is settled.
+//! Core's behaviour too. [`Sequential`] has the details, how a chain is settled, and
+//! which NAM Core output a chain is held to.
 //!
 //! A `SlimmableContainer` carries a width dial as a CPU/quality trade-off. Each
 //! submodel keeps its own state, so switching mid-stream leaves the newly-selected
@@ -227,12 +235,25 @@
 //!
 //! A `Sequential` is settled as a chain: the silence goes through its children in
 //! series, because a child rests against the output of the one before it, and a
-//! settled model with biases does not put out silence. NAM Core does the same, for
-//! the sum of the children's prewarm lengths rounded up to a whole buffer, which
-//! is not always long enough for a later child's history to fill, so where its
-//! chain starts depends on the host's buffer size. This crate runs the chain for
-//! its receptive field as well, and it always starts settled: the state NAM Core
-//! reaches whenever its buffer is long enough. [`Sequential`] has the details.
+//! settled model with biases does not put out silence. Its
+//! [`Model::prewarm_samples`] is what that takes: what the children need for their
+//! own state, added up, plus the chain's receptive field, for each child's history
+//! to fill with the resting output of the one before it.
+//!
+//! NAM Core runs a chain for the first part only, rounded up to a whole buffer of the
+//! size the host reset it with, so whether its chain starts settled depends on the
+//! host. The reference a chain is held to here is the settled one: NAM Core reset
+//! with a buffer at least `prewarm_samples()` long, which is also what the Python
+//! trainer's forward pass gives, since it pads the chain as a whole by its receptive
+//! field. A host with a shorter buffer starts with part of the first child's startup
+//! transient still in the later children's histories. The NAM plugin is one: it
+//! resets a model with 2048 samples. For NAM's standard WaveNet followed by a
+//! 6000-tap impulse response, NAM Core reset that way is up to `4.4e-3` away from the
+//! settled chain, against a peak of `0.22`, and more than `1e-4` away for most of the
+//! first 3400 samples, about 70 ms. To start where such a host does, build with
+//! [`Model::from_nam_without_prewarm`] and push silence for NAM Core's own count,
+//! `prewarm_samples() - receptive_field()`, rounded up to a whole number of the
+//! host's buffers. [`Sequential`] has the details.
 //!
 //! **Opting out.** [`Model::from_nam_without_prewarm`] and
 //! [`Model::reset_without_prewarm`] give the zero-filled starting state instead. That

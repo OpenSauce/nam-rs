@@ -14,9 +14,9 @@ use crate::model_runtime::Model;
 /// from a buffer on the stack, so prewarming allocates nothing.
 const PREWARM_BLOCK: usize = 512;
 
-/// The most silence a chain may need to settle, in samples: its prewarm length plus
-/// its receptive field. A chain that needs more is refused with
-/// [`Error::ConfigTooLarge`].
+/// The longest prewarm a chain may have, in samples: what its children need for
+/// their own state plus its receptive field ([`Model::prewarm_samples`]). A chain
+/// that needs more is refused with [`Error::ConfigTooLarge`].
 ///
 /// [`Model::from_nam`] runs the children over that much silence, so without a
 /// ceiling a file could keep the loader busy for as long as its author liked, by
@@ -27,7 +27,12 @@ const PREWARM_BLOCK: usize = 512;
 ///
 /// As with that WaveNet ceiling, this bounds how long the silence is and not what a
 /// sample of it costs, which is every child's forward pass and grows with the
-/// weights the file carries.
+/// weights the file carries. The case to know is a long Linear that is not the last
+/// child. It is convolved for the whole run, which is at least as long as its own
+/// response, so the time to load grows with the square of its taps: a chain of two
+/// Linears of `2^17` taps each, far inside the ceiling, takes about two seconds to
+/// load in a release build. (A Linear that is last costs nothing here: see
+/// [`Sequential::prewarm`].)
 const MAX_SETTLE_SAMPLES: usize = 1 << 20;
 
 /// A chain of complete models run in series (NAM Core `Sequential`): the first
@@ -93,27 +98,64 @@ const MAX_SETTLE_SAMPLES: usize = 1 << 20;
 /// not zero, so that constant, not silence, is what the next child rests against.
 /// This crate does the same.
 ///
-/// The two differ in how long the silence runs. NAM Core pushes the sum of the
-/// children's own prewarm lengths ([`Model::prewarm_samples`] reports that sum),
-/// rounded up to a whole number of the host's buffers. That is enough for each
-/// child's own state, but not always for a later child's history to fill with the
-/// settled output of the one before it: an impulse response behind a WaveNet still
-/// holds part of the WaveNet's startup transient, unless the rounding happened to
-/// cover it. So where NAM Core's chain starts from depends on the host's buffer
-/// size. Here the silence runs for the prewarm length plus the chain's
-/// [receptive field](Model::receptive_field), which fills every history, and the
-/// chain always starts settled: more silence would change nothing. That is the
-/// state NAM Core reaches whenever its own run is long enough, and from there the
-/// two agree from the first sample.
+/// Settling a chain takes two things. Each child's own state has to settle, which
+/// takes what the children need on their own, added up. And each child's history
+/// has to fill with the resting output of the child before it, which takes the
+/// chain's [receptive field](Model::receptive_field) more: an impulse response
+/// behind a WaveNet holds the WaveNet's startup transient until that has passed
+/// through it. [`Model::prewarm_samples`] is the two together. That much silence is
+/// what [`Model::from_nam`] and [`Model::prewarm`] run through the chain, and what
+/// a host pushes to settle one it built with
+/// [`Model::from_nam_without_prewarm`]. After it more silence changes nothing.
 ///
 /// [`Model::reset`] returns every child to that state by copying it back, without
 /// running the chain again.
+///
+/// # The reference for a chain
+///
+/// NAM Core counts only the first of the two: its `GetPrewarmSamples()` for a
+/// chain is the sum of its children's, which here is
+/// `prewarm_samples() - receptive_field()`. It pushes that much silence rounded up
+/// to a whole number of buffers, of the size the host reset it with. So whether NAM
+/// Core's chain starts settled depends on the host's buffer, and a chain has no
+/// single NAM Core start to match.
+///
+/// The reference this crate matches from the first sample is the settled chain:
+///
+/// - NAM Core reset with a buffer at least as long as the chain's
+///   `prewarm_samples()`.
+/// - The Python trainer's forward pass, which pads the chain as a whole with its
+///   receptive field of silence. Run on the fixtures of this crate, the trainer's
+///   `main` branch agrees with NAM Core's settled output and not with the output
+///   below.
+///
+/// A NAM Core host that resets with a shorter buffer starts with part of the first
+/// child's startup transient still in the later children's histories, and differs
+/// from this crate for about the chain's receptive field after a load or a reset.
+/// The NAM plugin is such a host: it resets a model with 2048 samples as it loads
+/// it. Measured on NAM's standard WaveNet followed by a 6000-tap impulse response,
+/// a chain with a prewarm length of 14,185 samples of which NAM Core counts 4093
+/// and at that buffer pushes 4096: NAM Core's output is up to `4.4e-3` away from the
+/// settled chain's, against a peak of `0.22`, and more than `1e-4` away on 2892 of
+/// the first 3437 samples, about 70 ms at 48 kHz. This crate is within `3e-7` of the
+/// settled output throughout.
+///
+/// To start where such a host starts, build the chain with
+/// [`Model::from_nam_without_prewarm`], or call [`Model::reset_without_prewarm`],
+/// and push silence for NAM Core's count, `prewarm_samples() - receptive_field()`,
+/// rounded up to a whole number of the host's buffers. On the chain above that is
+/// 4096 samples for a 2048-sample buffer, and it reproduces NAM Core's output for
+/// that buffer within the parity bounds. (The count differs from NAM Core's in one
+/// case: an LSTM child whose file states no sample rate, which NAM Core counts as
+/// one sample. See [`Lstm::prewarm_samples`](crate::Lstm::prewarm_samples).)
 #[derive(Debug)]
 pub struct Sequential {
     /// The children in processing order. Never empty.
     children: Vec<Model>,
-    /// The sum of the children's prewarm lengths: NAM Core's `GetPrewarmSamples()`.
-    prewarm_samples: usize,
+    /// The sum of what the children need for their own state: NAM Core's
+    /// `GetPrewarmSamples()` for the chain. Not the whole of what settles it, which
+    /// is this plus [`Self::receptive_field`].
+    state_prewarm_samples: usize,
     /// The receptive field of the chain as a whole.
     receptive_field: usize,
     /// The expected sample rate of the chain
@@ -168,10 +210,12 @@ impl Sequential {
             .collect::<Result<Vec<_>, _>>()?;
 
         let add = |a: usize, b: usize| a.checked_add(b).ok_or(Error::ConfigTooLarge);
-        let mut prewarm_samples = 0;
+        let mut state_prewarm_samples = 0;
         let mut reach = 0;
         for child in &children {
-            prewarm_samples = add(prewarm_samples, child.prewarm_samples())?;
+            // Not `prewarm_samples()`: for a child that is itself a chain that
+            // includes its receptive field, which `reach` is about to count.
+            state_prewarm_samples = add(state_prewarm_samples, child.state_prewarm_samples())?;
             reach = add(reach, child.receptive_field().saturating_sub(1))?;
         }
         // Each child reaches one sample less far back than its receptive field,
@@ -181,13 +225,13 @@ impl Sequential {
         // LSTM as 1, where this crate says 0, so it would say 1 for that chain.)
         let feed_forward = children.iter().any(|child| child.receptive_field() > 0);
         let receptive_field = add(reach, usize::from(feed_forward))?;
-        if add(prewarm_samples, receptive_field)? > MAX_SETTLE_SAMPLES {
+        if add(state_prewarm_samples, receptive_field)? > MAX_SETTLE_SAMPLES {
             return Err(Error::ConfigTooLarge);
         }
 
         Ok(Self {
             children,
-            prewarm_samples,
+            state_prewarm_samples,
             receptive_field,
             expected_sample_rate: model.expected_sample_rate(),
             loudness: model.loudness(),
@@ -220,9 +264,21 @@ impl Sequential {
             .fold(x, |sample, child| child.process_sample(sample))
     }
 
-    /// The sum of the children's prewarm lengths, as NAM Core reports it.
+    /// How much silence settles the chain, and what [`Sequential::prewarm`] pushes:
+    /// what the children need for their own state, then the chain's receptive
+    /// field, for each child's history to fill with the resting output of the one
+    /// before it. See "Settling" on the type.
     pub(crate) fn prewarm_samples(&self) -> usize {
-        self.prewarm_samples
+        // Within `MAX_SETTLE_SAMPLES`, as `build` checked.
+        self.state_prewarm_samples + self.receptive_field
+    }
+
+    /// The sum of what the children need for their own state, which is the whole of
+    /// what NAM Core counts for a chain (its `GetPrewarmSamples()`). A chain that
+    /// has this one as a child adds this, and not [`Sequential::prewarm_samples`],
+    /// to its own: the receptive field is counted once, for the outermost chain.
+    pub(crate) fn state_prewarm_samples(&self) -> usize {
+        self.state_prewarm_samples
     }
 
     /// The receptive field of the chain: one more than the children reach back
@@ -231,15 +287,14 @@ impl Sequential {
         self.receptive_field
     }
 
-    /// Settle the chain against silence: its prewarm length plus its receptive
-    /// field of zeros, through every child in series. See "Settling" on the type.
+    /// Settle the chain against silence: [`Sequential::prewarm_samples`] zeros,
+    /// through every child in series. See "Settling" on the type.
     pub(crate) fn prewarm(&mut self) {
+        let mut left = self.prewarm_samples();
         let Some((last, rest)) = self.children.split_last_mut() else {
             return;
         };
         let mut silence = [0.0_f32; PREWARM_BLOCK];
-        // Within `MAX_SETTLE_SAMPLES`, as `build` checked.
-        let mut left = self.prewarm_samples + self.receptive_field;
         while left > 0 {
             let n = left.min(PREWARM_BLOCK);
             let block = &mut silence[..n];
@@ -503,20 +558,74 @@ mod tests {
     }
 
     #[test]
-    fn prewarm_samples_is_the_sum_of_the_childrens() {
-        // NAM Core's `GetPrewarmSamples()`; the counts themselves are pinned against
-        // it in tests/prewarm.rs.
+    fn prewarm_samples_is_the_childrens_own_plus_the_chains_receptive_field() {
+        // What the children need for their own state is NAM Core's count for the
+        // chain (pinned against it in tests/prewarm.rs). What settles the chain is
+        // that and its receptive field.
         let wavenet = build("reference.nam").prewarm_samples();
         let lstm = build("reference_lstm.nam").prewarm_samples();
         assert_eq!(build("linear_short.nam").prewarm_samples(), 0);
+
+        let chain = build("sequential_wavenet_linear.nam");
+        assert_eq!(chain.state_prewarm_samples(), wavenet);
+        assert_eq!(chain.prewarm_samples(), wavenet + chain.receptive_field());
+
+        let chain = build("sequential_three.nam");
+        assert_eq!(chain.state_prewarm_samples(), wavenet + lstm);
         assert_eq!(
-            build("sequential_wavenet_linear.nam").prewarm_samples(),
-            wavenet
+            chain.prewarm_samples(),
+            wavenet + lstm + chain.receptive_field()
         );
-        assert_eq!(
-            build("sequential_three.nam").prewarm_samples(),
-            wavenet + lstm
-        );
+
+        // For every other model the two are one number.
+        for name in [
+            "reference.nam",
+            "reference_lstm.nam",
+            "linear_short.nam",
+            "slimmable_container.nam",
+        ] {
+            let model = build(name);
+            assert_eq!(
+                model.state_prewarm_samples(),
+                model.prewarm_samples(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_chain_in_a_chain_counts_its_receptive_field_once() {
+        // The receptive field of the inner chain is part of the outer one's. Were
+        // the outer chain to add up its children's `prewarm_samples()`, the inner
+        // chain's would be in the sum twice.
+        let taps = |n: usize| tiny_linear(&vec![0.5; n]);
+        let lstm = || with_rate(tiny_lstm(), json!(48000));
+        let inner = sequential(vec![lstm(), taps(5)]);
+        let nested = Model::from_nam(&parse(&sequential(vec![inner, taps(7)]))).expect("build");
+        let flat =
+            Model::from_nam(&parse(&sequential(vec![lstm(), taps(5), taps(7)]))).expect("build");
+        assert_eq!(flat.receptive_field(), 4 + 6 + 1);
+        assert_eq!(flat.state_prewarm_samples(), 24_000);
+        assert_eq!(flat.prewarm_samples(), 24_000 + 11);
+        assert_eq!(nested.receptive_field(), flat.receptive_field());
+        assert_eq!(nested.state_prewarm_samples(), flat.state_prewarm_samples());
+        assert_eq!(nested.prewarm_samples(), flat.prewarm_samples());
+
+        // The same through a container: a chain as the submodel of a container that
+        // is itself a child. The container reports its active submodel's lengths.
+        let container = json!({
+            "version": "0.7.0", "architecture": "SlimmableContainer", "sample_rate": 48000,
+            "config": { "submodels": [
+                { "max_value": 1.0, "model": sequential(vec![lstm(), taps(5)]) },
+            ]},
+            "weights": [],
+        });
+        let alone = Model::from_nam(&parse(&container)).expect("build container");
+        assert_eq!(alone.prewarm_samples(), 24_000 + 5);
+        assert_eq!(alone.state_prewarm_samples(), 24_000);
+        let through =
+            Model::from_nam(&parse(&sequential(vec![container, taps(7)]))).expect("build");
+        assert_eq!(through.prewarm_samples(), flat.prewarm_samples());
     }
 
     #[test]
@@ -636,6 +745,7 @@ mod tests {
         let mut nested = Model::from_nam(&parse(&nested)).expect("build nested");
         let mut flat = build("sequential_three.nam");
         assert_eq!(nested.prewarm_samples(), flat.prewarm_samples());
+        assert_eq!(nested.state_prewarm_samples(), flat.state_prewarm_samples());
         assert_eq!(nested.receptive_field(), flat.receptive_field());
 
         let x = signal(600);
@@ -711,7 +821,7 @@ mod tests {
             tiny_linear(&response),
         ]);
         let mut model = Model::from_nam(&parse(&file)).expect("build");
-        assert_eq!(model.prewarm_samples(), 24_000);
+        assert_eq!(model.prewarm_samples(), 24_000 + taps);
         assert_eq!(model.receptive_field(), taps);
 
         let mut lstm =

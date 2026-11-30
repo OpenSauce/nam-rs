@@ -28,6 +28,7 @@
   "reference_standard.nam": 4093,
   "sequential_lstm_linear.nam": 24000,
   "sequential_nested.nam": 59,
+  "sequential_standard_linear_long.nam": 4093,
   "sequential_three.nam": 24023,
   "sequential_unsettled.nam": 24000,
   "sequential_wavenet_linear.nam": 23,

@@ -37,9 +37,22 @@ pub enum Error {
         found: usize,
     },
 
-    /// The `config`'s declared dimensions are so large that the implied weight
-    /// count overflows `usize`, so the model cannot be built. Indicates a corrupt
-    /// or adversarial file rather than a real capture.
+    /// The `config` describes a model too large to build. Indicates a corrupt or
+    /// adversarial file rather than a real capture. It is returned before anything
+    /// is allocated, when any of these holds:
+    ///
+    /// - The declared dimensions imply a weight count that overflows `usize`.
+    /// - A WaveNet's receptive field, counted with the nested `condition_dsp` it
+    ///   starts from, is more than `2^20` samples (about 22 seconds at 48 kHz).
+    ///   Loading allocates that much history per channel and prewarms the model
+    ///   over that many samples.
+    /// - The convolution history of all the file's WaveNets together, every
+    ///   submodel and nested `condition_dsp` included, is more than `2^26` values
+    ///   (256 MiB).
+    ///
+    /// Real models are orders of magnitude below both ceilings: NAM's standard
+    /// WaveNet has a receptive field of 4093 samples and keeps about 0.3 million
+    /// values of history.
     #[error("model config dimensions are too large to be valid")]
     ConfigTooLarge,
 }

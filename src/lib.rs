@@ -102,6 +102,11 @@
 //! convolutions whose channel counts are not divisible by the group count, a container
 //! with no submodels, and similar.
 //!
+//! So is a file that describes a model far larger than any real one. A WaveNet whose
+//! dilations add up to an enormous receptive field, for instance, fails with
+//! [`Error::ConfigTooLarge`] before anything is allocated, where it would otherwise
+//! exhaust memory or spend minutes prewarming. The ceilings are listed on that error.
+//!
 //! ## Prewarm and state
 //!
 //! [`Model::from_nam`] returns a **prewarmed** model: one that has been settled

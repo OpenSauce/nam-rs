@@ -133,6 +133,10 @@ impl Model {
                 if cfg.submodels.is_empty() {
                     return Err(Error::UnsupportedFeature("empty SlimmableContainer".into()));
                 }
+                // Every submodel is built, so they share one history budget: check
+                // the sum before building any. (Each WaveNet submodel then checks
+                // its own receptive field as it is built.)
+                crate::wavenet::check_history_budget(model)?;
                 let mut submodels = Vec::with_capacity(cfg.submodels.len());
                 let mut max_values = Vec::with_capacity(cfg.submodels.len());
                 for sm in &cfg.submodels {

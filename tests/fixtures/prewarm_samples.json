@@ -5,6 +5,7 @@
   "a2_gated.nam": 7,
   "a2_grouped.nam": 7,
   "a2_head1x1.nam": 7,
+  "a2_head_dilation.nam": 16,
   "a2_layer1x1_film_gated.nam": 7,
   "a2_layer1x1_film_none.nam": 7,
   "condition_dsp_lstm.nam": 24010,

@@ -57,6 +57,26 @@ fn slimmable_wavenet_still_builds_and_runs() {
     m.process_buffer(&mut buf); // must not panic
 }
 
+fn first_array_head_dilation(name: &str) -> usize {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    let model = NamModel::from_file(path).expect("parse fixture");
+    match &model.config {
+        ModelConfig::WaveNet(cfg) => cfg.layers[0].head_dilation,
+        other => panic!("{name}: expected a WaveNet, got {other:?}"),
+    }
+}
+
+#[test]
+fn head_dilation_is_read_from_the_nested_head_and_defaults_to_one() {
+    // `a2_head_dilation.nam` sets the key. `conv_head.nam` has a nested `head` block
+    // without it, and `reference.nam` has the A1 form with no `head` block at all.
+    assert_eq!(first_array_head_dilation("a2_head_dilation.nam"), 3);
+    assert_eq!(first_array_head_dilation("conv_head.nam"), 1);
+    assert_eq!(first_array_head_dilation("reference.nam"), 1);
+}
+
 /// A minimal but structurally-valid WaveNet `.nam`, with `sample_rate` omitted.
 const MINIMAL_WAVENET: &str = r#"{
     "version": "0.5.4",

@@ -832,10 +832,10 @@ struct TappedConv {
 }
 
 /// Every convolution in `cfg` that can reach back past the current sample: each
-/// layer's dilated conv, each array's (possibly multi-tap) head rechannel, and the
-/// post-stack head's chain. These are the convs that keep input history, `in_ch`
-/// rows of it each; every other conv in a WaveNet is a 1x1. The nested
-/// `condition_dsp` is a model of its own and is not walked here.
+/// layer's dilated conv, each array's (possibly multi-tap, possibly dilated) head
+/// rechannel, and the post-stack head's chain. These are the convs that keep input
+/// history, `in_ch` rows of it each; every other conv in a WaveNet is a 1x1. The
+/// nested `condition_dsp` is a model of its own and is not walked here.
 ///
 /// Both size checks, [`receptive_field`] and [`history_floats`], read the config
 /// through this, so they cannot disagree about which convs there are.
@@ -864,7 +864,7 @@ fn history_convs(cfg: &WaveNetConfig) -> impl Iterator<Item = TappedConv> + '_ {
                 in_ch: head_in,
                 out_ch: la.head_size,
                 kernel: la.head_kernel_size,
-                dilation: 1,
+                dilation: la.head_dilation,
             }))
     });
     // The chain is `in_channels → channels → … → channels → out_channels`: every
@@ -911,10 +911,11 @@ fn conv_history(conv: &TappedConv) -> Result<(usize, usize), Error> {
 }
 
 /// Receptive field implied by `config`: per layer `(kernel_size - 1)·dilation`,
-/// plus `(head_kernel_size - 1)` per array for the (possibly multi-tap) head, plus
-/// `Σ(kernel - 1)` for the post-stack head. The accumulator starts at `base`, which
-/// is `1` for a plain model and the nested `condition_dsp`'s receptive field when one
-/// is present (NAMCore: prewarm = `condition_dsp->PrewarmSamples()` instead of 1).
+/// plus `(head_kernel_size - 1)·head_dilation` per array for the (possibly multi-tap,
+/// possibly dilated) head, plus `Σ(kernel - 1)` for the post-stack head. The
+/// accumulator starts at `base`, which is `1` for a plain model and the nested
+/// `condition_dsp`'s receptive field when one is present (NAMCore: prewarm =
+/// `condition_dsp->PrewarmSamples()` instead of 1).
 ///
 /// [`Error::ConfigTooLarge`] if the sum overflows or passes [`MAX_RECEPTIVE_FIELD`].
 fn receptive_field(cfg: &WaveNetConfig, base: usize) -> Result<usize, Error> {
@@ -1271,6 +1272,7 @@ fn build_array(r: &mut Reader, la: &LayerArrayConfig) -> Result<LayerArray, Erro
         head_in,
         la.head_size,
         la.head_kernel_size,
+        la.head_dilation,
         rechannel_w,
         layers,
         head_w,
@@ -1331,7 +1333,7 @@ mod tests {
             for (k, &d) in la.kernel_sizes.iter().zip(&la.dilations) {
                 want += (k - 1) * d;
             }
-            want += la.head_kernel_size - 1;
+            want += (la.head_kernel_size - 1) * la.head_dilation;
         }
         assert_eq!(WaveNet::new(&model).unwrap().receptive_field(), want);
     }
@@ -1612,9 +1614,9 @@ mod tests {
 
     #[test]
     fn receptive_field_sums_dilated_taps() {
-        // rf = 1 + Σ(k-1)·d + Σ(head_kernel_size-1) over all arrays. Here the head
-        // kernel is 1 so its term vanishes; mirrors the reference model: kernel 3,
-        // dilations [1,2] then [8].
+        // rf = 1 + Σ(k-1)·d + Σ(head_kernel_size-1)·head_dilation over all arrays. Here
+        // the head kernel is 1 so its term vanishes; mirrors the reference model:
+        // kernel 3, dilations [1,2] then [8].
         let cfg = WaveNetConfig {
             layers: vec![
                 mk_layer(serde_json::json!({
@@ -1639,6 +1641,27 @@ mod tests {
         // TINY (kernel 1, dilation 1) reaches back over no past samples: rf = 1.
         let model = NamModel::from_json_str(TINY).unwrap();
         assert_eq!(WaveNet::new(&model).unwrap().receptive_field(), 1);
+    }
+
+    /// The two nested-head arrays of NAM Core's `test_layer_head_config.cpp`
+    /// (v0.6.0): a 3-tap head over one kernel-1 layer. NAM Core asserts that the array
+    /// reaches back 2 samples with `head_dilation` absent and 6 with
+    /// `head_dilation: 3`. The receptive field here counts the current sample as well.
+    #[test]
+    fn receptive_field_counts_the_head_dilation() {
+        let rf = |head: serde_json::Value| {
+            let model = wavenet_model(vec![mk_layer(serde_json::json!({
+                "input_size": 1, "condition_size": 1, "head": head, "channels": 2,
+                "kernel_size": 1, "dilations": [1], "activation": "ReLU"
+            }))]);
+            receptive_field(wavenet_cfg(&model), 1).unwrap()
+        };
+        let undilated = serde_json::json!({"out_channels": 1, "kernel_size": 3, "bias": true});
+        let dilated = serde_json::json!({
+            "out_channels": 1, "kernel_size": 3, "head_dilation": 3, "bias": true
+        });
+        assert_eq!(rf(undilated), 1 + 2);
+        assert_eq!(rf(dilated), 1 + 6);
     }
 
     #[test]
@@ -2129,6 +2152,42 @@ mod tests {
         assert_eq!(wn.prewarm_samples(), MAX_RECEPTIVE_FIELD);
 
         let past = parse(two_taps(MAX_RECEPTIVE_FIELD));
+        assert!(matches!(WaveNet::new(&past), Err(Error::ConfigTooLarge)));
+    }
+
+    /// `head_dilation` is as free of the weight count as a layer's dilation is, and
+    /// both size checks count it: a head of two taps `head_dilation` apart has a
+    /// receptive field of `1 + head_dilation` and one row of `2 * head_dilation`
+    /// columns of history (given `head_dilation >= MAX_BLOCK`), exactly as
+    /// [`two_taps`] has for a layer.
+    #[test]
+    fn the_size_ceilings_count_a_dilated_head() {
+        // Nine weights: rechannel 1, conv 1 + 1, mixin 1, 1x1 1 + 1, head 2, head_scale 1.
+        let dilated_head = |head_dilation: usize| {
+            parse(serde_json::json!({
+                "version": "0.7.0", "architecture": "WaveNet",
+                "config": {
+                    "layers": [{
+                        "input_size": 1, "condition_size": 1, "channels": 1,
+                        "kernel_size": 1, "dilations": [1], "activation": "ReLU",
+                        "head": {
+                            "out_channels": 1, "kernel_size": 2,
+                            "head_dilation": head_dilation, "bias": false
+                        }
+                    }],
+                    "head": null, "head_scale": 1.0
+                },
+                "weights": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            }))
+        };
+
+        let at = dilated_head(MAX_RECEPTIVE_FIELD - 1);
+        assert_eq!(history_floats(&at).unwrap(), 2 * (MAX_RECEPTIVE_FIELD - 1));
+        let wn = WaveNet::new(&at).expect("a receptive field at the ceiling builds");
+        assert_eq!(wn.receptive_field(), MAX_RECEPTIVE_FIELD);
+        assert_eq!(wn.prewarm_samples(), MAX_RECEPTIVE_FIELD);
+
+        let past = dilated_head(MAX_RECEPTIVE_FIELD);
         assert!(matches!(WaveNet::new(&past), Err(Error::ConfigTooLarge)));
     }
 

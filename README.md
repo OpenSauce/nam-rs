@@ -68,8 +68,7 @@ cargo run --release --example streaming -- path/to/model.nam   # the full block-
 ```
 
 Need a `.nam` to try it with? [TONE3000](https://www.tone3000.com) is a catalogue of
-captures to download, and [tone3000-rs](https://github.com/OpenSauce/tone3000-rs) is a
-Rust client for it.
+captures to download.
 
 ### Slimmable models
 
@@ -159,11 +158,6 @@ Numbers vary with CPU and model size, so run `cargo bench` on your own target. T
 
 `nam-rs` is `0.x`: a breaking change bumps the minor version. Each release's notes are
 on the [releases page](https://github.com/OpenSauce/nam-rs/releases).
-
-## Used by
-
-[rustortion](https://github.com/OpenSauce/rustortion), a low-latency guitar amp
-simulator, runs its NAM stage on `nam-rs`.
 
 ## Development
 

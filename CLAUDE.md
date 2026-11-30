@@ -2,7 +2,7 @@
 
 Guidance for agents working in **nam-rs**: pure-Rust, real-time-safe inference for
 [Neural Amp Modeler](https://www.neuralampmodeler.com/) (NAM) `.nam` files. Published on
-crates.io; [rustortion](https://github.com/OpenSauce/rustortion) is the first consumer.
+crates.io; `rustortion` is the first consumer.
 
 ## The two contracts
 

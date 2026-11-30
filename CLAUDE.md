@@ -7,7 +7,7 @@ crates.io; [rustortion](https://github.com/OpenSauce/rustortion) is the first co
 ## The two contracts
 
 Every change holds both. The "Design contract" section of the crate doc in `src/lib.rs`
-is their one full statement.
+states them for users.
 
 1. **Parity** — output matches the reference implementations for the same file and
    input, from the first sample. The bounds are `MAX_ESR` and `MAX_SAMPLE_ERROR` in
@@ -20,8 +20,9 @@ is their one full statement.
 
 ## Vocabulary
 
-`CONTEXT.md` is the glossary. Use its terms, and check its _Avoid_ lists, in every doc
-comment, README edit, commit, issue and PR. The one most often misused: **parity** is the
+`CONTEXT.md` is the glossary. Read it before writing any doc comment, README text,
+commit, issue or PR, then use its terms and keep to its _Avoid_ lists. The one most often
+misused: **parity** is the
 numeric claim only, and how much of NAM Core's feature surface is implemented is
 **feature coverage**.
 
@@ -30,8 +31,8 @@ numeric claim only, and how much of NAM Core's feature surface is implemented is
 - Any public-API change is breaking. Stay in `0.x`, where a breaking change bumps the
   minor; `1.0.0` waits until the surface has settled.
 - Rustdoc is part of the API and changes in the same commit as the code: the crate-level
-  `//!` doc in `src/lib.rs`, the `///` on every public item, and `README.md`. Both are
-  doctested, so `cargo test --doc` is the staleness guard.
+  `//!` doc in `src/lib.rs`, the `///` on every public item, and `README.md`. The crate
+  doc and the README are doctested, so `cargo test --doc` is the staleness guard.
 - `README.md` is the landing page and `src/lib.rs` is the reference. Detail goes in
   `lib.rs`; the README stays short and links to it.
 - `Cargo.toml`'s `exclude` keeps `tests/` out of the published crate, so anything a user
@@ -56,8 +57,8 @@ License texts are in `NOTICE`. Keep attribution intact.
 
 ## Format gotchas
 
-- `weights` is one flat `f32` array consumed in `export_weights` order. Its final element
-  is `head_scale`.
+- `weights` is one flat `f32` array consumed in `export_weights` order. A WaveNet's final
+  element is `head_scale`.
 - `sample_rate` is optional and defaults to 48 kHz.
 - An LSTM streams from the initial hidden and cell state exported in the file, not from
   zeros.
@@ -80,8 +81,8 @@ cargo clippy --all-targets -- -D warnings
 ## Conventions
 
 - **TDD.** Forward-pass code starts from a failing test, and the parity test drives the
-  implementation. Build bottom-up (`Conv1d` → `Layer` → `LayerArray` → `WaveNet`) with a
-  unit test per component.
+  implementation. Build a new architecture bottom-up, smallest component first, with a
+  unit test for each, as WaveNet was (`Conv1d` → `Layer` → `LayerArray` → `WaveNet`).
 - Conventional commits (`feat:`, `fix:`, …), with no `Co-Authored-By` or "Generated with"
   footers.
 - Work on feature branches and PR into `main`.
@@ -90,6 +91,8 @@ cargo clippy --all-targets -- -D warnings
   `tests/`, so plans and working notes stay local.
 
 ## Releasing
+
+Only when asked to release:
 
 1. Merge a version-bump PR into `main`.
 2. `cargo publish` from `main`.

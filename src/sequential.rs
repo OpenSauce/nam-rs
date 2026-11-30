@@ -713,7 +713,8 @@ mod tests {
         assert_eq!(model.prewarm_samples(), 24_000);
         assert_eq!(model.receptive_field(), taps);
 
-        let mut lstm = Model::from_nam(&parse(&tiny_lstm())).expect("build");
+        let mut lstm =
+            Model::from_nam(&parse(&with_rate(tiny_lstm(), json!(48000)))).expect("build");
         let rest = lstm.process_sample(0.0);
         assert_ne!(rest, 0.0, "the LSTM must not rest at zero for this to bite");
         let want: f64 = response

@@ -162,6 +162,22 @@ impl LayerArray {
             layer.reset();
         }
     }
+
+    pub(super) fn capture_settled(&mut self) {
+        self.rechannel.capture_settled();
+        self.head_rechannel.capture_settled();
+        for layer in &mut self.layers {
+            layer.capture_settled();
+        }
+    }
+
+    pub(super) fn restore_settled(&mut self) {
+        self.rechannel.restore_settled();
+        self.head_rechannel.restore_settled();
+        for layer in &mut self.layers {
+            layer.restore_settled();
+        }
+    }
 }
 
 #[cfg(test)]

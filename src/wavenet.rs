@@ -40,6 +40,10 @@ use gating::Gating;
 use head::PostStackHead;
 use layer::{Layer, LayerDims, LayerWeights};
 
+/// Silence is pushed through [`WaveNet::prewarm`] in chunks of this many samples, from
+/// a buffer on the stack, so prewarming allocates nothing.
+const PREWARM_CHUNK: usize = 512;
+
 /// A ready-to-run WaveNet, with all scratch buffers pre-allocated.
 #[derive(Debug)]
 pub struct WaveNet {
@@ -71,6 +75,12 @@ pub struct WaveNet {
     /// Samples of input history the deepest dilated tap reaches back over; equals
     /// the model's warmup length / processing latency in samples.
     receptive_field: usize,
+    /// Samples of silence [`WaveNet::prewarm`] pushes. Equal to `receptive_field`
+    /// unless a nested `condition_dsp` needs longer than its receptive field.
+    prewarm_samples: usize,
+    /// Whether [`WaveNet::capture_settled`] has run, i.e. whether there is a settled
+    /// state for [`WaveNet::restore_settled`] to copy back.
+    settled_captured: bool,
     /// Head-accumulator width of the first array (its incoming head is silence this
     /// wide).
     head_in0: usize,
@@ -102,6 +112,12 @@ impl WaveNet {
     ///
     /// All allocation happens here. Fails if the architecture is unsupported, an
     /// activation is unknown, or the flat weight blob does not match the config.
+    ///
+    /// This is the raw constructor: the model starts from zero-filled history and is
+    /// **not** prewarmed, so its first [`receptive_field`](Self::receptive_field)
+    /// samples are a startup transient. [`Model::from_nam`](crate::Model::from_nam)
+    /// is the one that returns a settled model, as NAM Core's factory does and its
+    /// constructors do not. Call [`WaveNet::prewarm`] to settle a model built here.
     ///
     /// A top-level model is mono-output: this rejects a config whose forward pass
     /// would emit more than one channel (a last-array `head_size > 1` with no
@@ -248,6 +264,9 @@ impl WaveNet {
         // condition_dsp's prewarm seeds the RF accumulator (else 1). Compute before
         // moving `condition_dsp` into the struct.
         let rf_base = condition_dsp.as_ref().map_or(1, |m| m.receptive_field());
+        // The prewarm length is the same sum seeded with the condition_dsp's PREWARM
+        // length, which is longer than its receptive field when it is recurrent.
+        let prewarm_base = condition_dsp.as_ref().map_or(1, |m| m.prewarm_samples());
 
         Ok(Self {
             arrays,
@@ -258,6 +277,8 @@ impl WaveNet {
             cond_dsp_out: vec![0.0; cond_out_ch * MAX_BLOCK],
             head_scale,
             receptive_field: receptive_field(cfg, rf_base),
+            prewarm_samples: receptive_field(cfg, prewarm_base),
+            settled_captured: false,
             head_in0,
             head_a: vec![0.0; head_w],
             head_b: vec![0.0; head_w],
@@ -278,12 +299,38 @@ impl WaveNet {
     /// Receptive field in samples: how far back the deepest dilated tap reaches.
     ///
     /// This is the model's warmup length and its processing latency. The first
-    /// `receptive_field()` output samples of a fresh (or freshly [`reset`](Self::reset))
-    /// model are a startup transient computed against zero-filled history, so they
-    /// reflect the streaming zero-init convention (matching NAM Core / NeuralAudio)
-    /// rather than a training-time forward pass that pre-pads the whole input.
+    /// `receptive_field()` output samples of a model straight out of
+    /// [`WaveNet::new`] or [`reset`](Self::reset) are a startup transient computed
+    /// against zero-filled history. [`WaveNet::prewarm`] removes it, and
+    /// [`Model::from_nam`](crate::Model::from_nam) does that for you.
     pub fn receptive_field(&self) -> usize {
         self.receptive_field
+    }
+
+    /// How many samples of silence [`WaveNet::prewarm`] pushes.
+    ///
+    /// This is NAM Core's prewarm length for a WaveNet: the sum of the layer-array
+    /// and post-stack-head receptive fields, seeded with `1`, or with the nested
+    /// `condition_dsp`'s own prewarm length when the model has one. It equals
+    /// [`WaveNet::receptive_field`] unless a `condition_dsp` needs longer than its
+    /// receptive field to settle (an LSTM does).
+    pub fn prewarm_samples(&self) -> usize {
+        self.prewarm_samples
+    }
+
+    /// Settle the model against silence by pushing [`WaveNet::prewarm_samples`]
+    /// zeros through it, the nested `condition_dsp` included. See
+    /// [`Model::prewarm`](crate::Model::prewarm).
+    pub fn prewarm(&mut self) {
+        let mut silence = [0.0_f32; PREWARM_CHUNK];
+        let mut left = self.prewarm_samples;
+        while left > 0 {
+            let n = left.min(PREWARM_CHUNK);
+            // `process_buffer` runs in place, so the chunk has to be zeroed again.
+            silence[..n].fill(0.0);
+            self.process_buffer(&mut silence[..n]);
+            left -= n;
+        }
     }
 
     #[cfg(test)]
@@ -532,7 +579,12 @@ impl WaveNet {
         }
     }
 
-    /// Reset all internal state (ring buffers) to silence.
+    /// Reset all internal state to silence: the zero-filled history
+    /// [`WaveNet::new`] starts from.
+    ///
+    /// Like `new`, this does not prewarm, so follow it with [`WaveNet::prewarm`] if
+    /// the next samples should not be a startup transient. (On a [`crate::Model`],
+    /// [`Model::reset`](crate::Model::reset) restores the settled state directly.)
     pub fn reset(&mut self) {
         for a in &mut self.arrays {
             a.reset();
@@ -541,12 +593,58 @@ impl WaveNet {
             h.reset();
         }
         if let Some(c) = &mut self.condition_dsp {
-            c.reset();
+            c.reset_without_prewarm();
         }
+        self.clear_carry();
+    }
+
+    /// Zero the per-sample carry buffers. They are overwritten before they are read,
+    /// so this does not affect the output; it just leaves no stale audio behind.
+    fn clear_carry(&mut self) {
         self.head_a.fill(0.0);
         self.head_b.fill(0.0);
         self.sig_a.fill(0.0);
         self.sig_b.fill(0.0);
+    }
+
+    /// Remember the current state, the nested `condition_dsp`'s included, as the
+    /// settled state [`WaveNet::restore_settled`] returns to. Allocates; called once
+    /// by [`crate::Model`] at construction, after the prewarm.
+    pub(crate) fn capture_settled(&mut self) {
+        for a in &mut self.arrays {
+            a.capture_settled();
+        }
+        if let Some(h) = &mut self.post_stack_head {
+            h.capture_settled();
+        }
+        if let Some(c) = &mut self.condition_dsp {
+            c.capture_settled();
+        }
+        self.settled_captured = true;
+    }
+
+    /// Return to the state [`WaveNet::capture_settled`] saw. Copies only: no
+    /// allocation, no forward pass.
+    ///
+    /// If nothing was ever captured (a raw [`WaveNet::new`] wrapped in a
+    /// [`crate::Model`] by hand), it gets to the same state the long way instead:
+    /// clear, then prewarm. Still allocation-free.
+    pub(crate) fn restore_settled(&mut self) {
+        if !self.settled_captured {
+            self.reset();
+            self.prewarm();
+            return;
+        }
+        for a in &mut self.arrays {
+            a.restore_settled();
+        }
+        if let Some(h) = &mut self.post_stack_head {
+            h.restore_settled();
+        }
+        if let Some(c) = &mut self.condition_dsp {
+            c.restore_settled();
+        }
+        self.clear_carry();
     }
 }
 

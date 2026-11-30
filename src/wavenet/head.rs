@@ -130,6 +130,18 @@ impl PostStackHead {
             c.reset();
         }
     }
+
+    pub(super) fn capture_settled(&mut self) {
+        for (_, c) in &mut self.convs {
+            c.capture_settled();
+        }
+    }
+
+    pub(super) fn restore_settled(&mut self) {
+        for (_, c) in &mut self.convs {
+            c.restore_settled();
+        }
+    }
 }
 
 #[cfg(test)]

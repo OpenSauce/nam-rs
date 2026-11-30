@@ -10,7 +10,7 @@ Pure-Rust, real-time-safe inference for [Neural Amp Modeler](https://www.neurala
 Loads a `.nam` file and runs its neural-network forward pass with **no heap allocation
 on the audio thread** — suitable for a JACK callback, a VST3/CLAP `process()`, or any
 real-time audio graph. Output matches the reference Python and C++ implementations
-within `1e-5` per sample, once past the model's warmup.
+within `1e-5` per sample, from the first sample.
 
 ## Install
 
@@ -27,14 +27,11 @@ use nam_rs::{Model, NamModel};
 
 fn main() -> Result<(), nam_rs::Error> {
     // Off the audio thread: parsing, construction and buffers all allocate here.
+    // The model comes back settled against silence, so the first real block is
+    // clean; `model.reset()` returns it to this state.
     let file = NamModel::from_file("twin_reverb.nam")?;
     let mut model = Model::from_nam(&file)?;
     let mut block = vec![0.0_f32; 512];
-
-    // Settle the model against silence so the first real block is clean.
-    // `receptive_field()` is 0 for LSTM, so this is a no-op there.
-    let mut warmup = vec![0.0_f32; model.receptive_field()];
-    model.process_buffer(&mut warmup);
 
     // On the audio thread, once per block: in place, no allocation. State
     // carries across calls, so block-wise output matches one whole-buffer call.
@@ -54,10 +51,14 @@ resample — feed it audio at that rate, or resample in your host first. A misma
 produces silently wrong output, because dilations and recurrence are defined in
 samples, not seconds.
 
-**Warmup.** A WaveNet model's first `Model::receptive_field()` samples are a startup
-transient as the dilated stack fills against zero history — hence the settling step in
-the example above. LSTM models load an already-settled state and need none.
-`Model::reset()` clears a model's state back to that starting point.
+**Prewarm.** `Model::from_nam()` returns a model that is already settled against
+silence, and `Model::reset()` returns it to that state, so there is no startup
+transient and the output matches NAM Core from the first sample. A network that starts
+from zero-filled history is not at rest, which is why NAM Core prewarms too. `reset()`
+copies the settled state back rather than running the model again, so it allocates
+nothing and is safe on the audio thread. If you need the zero-filled starting state
+instead, which is what 0.4.1 and earlier gave you, use
+`Model::from_nam_without_prewarm()` and `Model::reset_without_prewarm()`.
 
 **Levels.** `Model::loudness()`, `input_level_dbu()` and `output_level_dbu()` give the
 calibration numbers for gain-staging. `nam-rs` runs the forward pass only: the DC

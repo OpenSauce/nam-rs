@@ -430,6 +430,34 @@ impl Layer {
             f.reset();
         }
     }
+
+    pub(super) fn capture_settled(&mut self) {
+        self.conv.capture_settled();
+        self.mixin.capture_settled();
+        if let Some(l) = &mut self.layer1x1 {
+            l.capture_settled();
+        }
+        if let Some(h) = &mut self.head1x1 {
+            h.capture_settled();
+        }
+        for f in self.films.iter_mut().flatten() {
+            f.capture_settled();
+        }
+    }
+
+    pub(super) fn restore_settled(&mut self) {
+        self.conv.restore_settled();
+        self.mixin.restore_settled();
+        if let Some(l) = &mut self.layer1x1 {
+            l.restore_settled();
+        }
+        if let Some(h) = &mut self.head1x1 {
+            h.restore_settled();
+        }
+        for f in self.films.iter_mut().flatten() {
+            f.restore_settled();
+        }
+    }
 }
 
 #[cfg(test)]

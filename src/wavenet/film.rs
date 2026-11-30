@@ -162,6 +162,14 @@ impl FiLM {
         self.cond_to_scale_shift.reset();
     }
 
+    pub(super) fn capture_settled(&mut self) {
+        self.cond_to_scale_shift.capture_settled();
+    }
+
+    pub(super) fn restore_settled(&mut self) {
+        self.cond_to_scale_shift.restore_settled();
+    }
+
     /// Rows the internal Conv1x1 emits: `(shift ? 2 : 1) * input_dim`.
     #[cfg(test)]
     pub(super) fn out_rows(&self) -> usize {

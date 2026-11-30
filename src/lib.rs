@@ -224,8 +224,8 @@
 //! host resets it with, so the state it starts from depends on the host. `nam-rs`
 //! settles the model for the half second it gives a 48 kHz file, which is the state
 //! NAM Core reaches when that buffer is long enough. The NAM plugin resets its
-//! models with a fixed buffer of 2048 samples. [`Lstm::prewarm_samples`] has the
-//! detail.
+//! models with a buffer of 2048 samples at the host's rate.
+//! [`Lstm::prewarm_samples`] has the detail.
 //!
 //! That pass happens once, inside `from_nam`, off the audio thread. The settled state
 //! is kept, so `reset` copies it back instead of running the model again: it

@@ -199,6 +199,33 @@ fn parse_fixture(name: &str) -> NamModel {
 }
 
 #[test]
+fn slimmable_select_and_reset_does_not_allocate() {
+    // `select_and_reset` restores the incoming submodel's settled state (a copy into
+    // pre-allocated buffers) and then writes the index. Checked across every
+    // submodel, on a container from each constructor, with no warm-up call outside
+    // the guard.
+    let nam = parse_fixture("slimmable_container.nam");
+    let mut buffer = vec![0.0_f32; 2100]; // > MAX_BLOCK
+    for mut m in [
+        Model::from_nam(&nam).expect("build container"),
+        Model::from_nam_without_prewarm(&nam).expect("build container"),
+    ] {
+        let n = m.as_slimmable().unwrap().len();
+        assert_no_alloc(|| {
+            // Twice round, so every submodel is switched to both clean and dirty.
+            for i in (0..n).chain(0..n) {
+                m.as_slimmable_mut().unwrap().select_and_reset(i);
+                m.process_buffer(&mut buffer);
+            }
+            // The no-change path, and the clamped one.
+            m.as_slimmable_mut().unwrap().select_and_reset(n - 1);
+            m.as_slimmable_mut().unwrap().select_and_reset(usize::MAX);
+            m.process_buffer(&mut buffer);
+        });
+    }
+}
+
+#[test]
 fn reset_and_reset_without_prewarm_do_not_allocate() {
     // `reset` restores the settled state captured at construction by copying it back;
     // `reset_without_prewarm` clears to the zero-filled state. Neither may allocate:

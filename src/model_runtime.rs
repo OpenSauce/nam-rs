@@ -307,8 +307,10 @@ impl Model {
         match self {
             Model::WaveNet(w) => w.capture_settled(),
             Model::Lstm(l) => l.capture_settled(),
-            // A Linear's settled state is its zero-filled one: nothing to keep.
-            Model::Linear(_) => {}
+            // On its own a Linear settles with silence in its history and keeps
+            // nothing. Behind another model in a chain it keeps what that model's
+            // resting output left there.
+            Model::Linear(l) => l.capture_settled(),
             Model::Slimmable(s) => s.submodels.iter_mut().for_each(Model::capture_settled),
         }
     }
@@ -318,7 +320,7 @@ impl Model {
         match self {
             Model::WaveNet(w) => w.restore_settled(),
             Model::Lstm(l) => l.restore_settled(),
-            Model::Linear(l) => l.reset(),
+            Model::Linear(l) => l.restore_settled(),
             Model::Slimmable(s) => s.submodels.iter_mut().for_each(Model::restore_settled),
         }
     }

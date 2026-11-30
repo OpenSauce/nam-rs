@@ -77,6 +77,11 @@ pub struct Linear {
     hist_len: usize,
     /// Where the next input goes. Always `>= hist_len`.
     w: usize,
+    /// The history [`Linear::capture_settled`] saw, when it was not silence: the
+    /// `hist_len` samples a model settles with behind another model in a
+    /// [`Sequential`](crate::Sequential). Empty when the settled history is
+    /// silence, which is every Linear that is not in such a chain.
+    settled: Vec<f32>,
     /// The loudness of the model
     pub(crate) loudness: Option<f32>,
     /// The input level of the model in dBu
@@ -154,6 +159,7 @@ impl Linear {
             buf: vec![0.0; len],
             hist_len,
             w: hist_len,
+            settled: Vec::new(),
             expected_sample_rate: model.expected_sample_rate(),
             loudness: model.loudness(),
             input_level_dbu: model.input_level_dbu(),
@@ -210,12 +216,43 @@ impl Linear {
     /// Clear the input history, returning the model to the state [`Linear::new`]
     /// built it in. Allocation-free.
     ///
-    /// For a Linear that state is also the settled one, so this is what
-    /// [`Model::reset`](crate::Model::reset) does too.
+    /// For a Linear on its own that state is also the settled one, so this is what
+    /// [`Model::reset`](crate::Model::reset) does too. (Not for one that runs behind
+    /// another model in a [`Sequential`](crate::Sequential): there the settled
+    /// history holds that model's resting output, and `Model::reset` on the chain
+    /// puts it back.)
     pub fn reset(&mut self) {
         // Only the newest `hist_len` samples are ever read again; anything after
         // them is overwritten by the next block before it is read.
         self.buf[..self.hist_len].fill(0.0);
+        self.w = self.hist_len;
+    }
+
+    /// Remember the current history as the settled state
+    /// [`Linear::restore_settled`] returns to. Allocates when that history is not
+    /// silence; called once by [`crate::Model`] at construction.
+    pub(crate) fn capture_settled(&mut self) {
+        let history = &self.buf[self.w - self.hist_len..self.w];
+        // Silence is what `reset` restores, so there is nothing to keep: a Linear
+        // that is not behind another model costs no second buffer.
+        self.settled = if history.iter().all(|sample| sample.to_bits() == 0) {
+            Vec::new()
+        } else {
+            history.to_vec()
+        };
+    }
+
+    /// Return to the history [`Linear::capture_settled`] saw: a copy, with no
+    /// allocation. The same as [`Linear::reset`] when that history was silence, or
+    /// when nothing was ever captured.
+    pub(crate) fn restore_settled(&mut self) {
+        if self.settled.is_empty() {
+            self.reset();
+            return;
+        }
+        // A captured history is `hist_len` samples long: nothing but `new` sets
+        // either.
+        self.buf[..self.hist_len].copy_from_slice(&self.settled);
         self.w = self.hist_len;
     }
 
@@ -456,6 +493,59 @@ mod tests {
             model.reset();
             assert_eq!(run(&mut model, &x), fresh, "{taps} taps");
         }
+    }
+
+    #[test]
+    fn restore_settled_returns_to_the_history_capture_settled_saw() {
+        // Behind another model in a Sequential the input a Linear settles against
+        // is that model's resting output, not silence, so its settled history is
+        // not zeros. Across the lengths where the history sits before, at and past
+        // the end of a block, and with none at all (one tap).
+        for taps in [1, 2, 4, MAX_BLOCK, MAX_BLOCK + 9] {
+            let weights: Vec<f32> = signal(taps).iter().map(|w| w / taps as f32).collect();
+            let file = linear_file(taps, true, &[&weights[..], &[0.25]].concat());
+            let x = signal(2 * MAX_BLOCK + 50);
+
+            // The state to come back to: a steady 0.3 for longer than the response.
+            let mut model = Linear::new(&file).expect("build");
+            run(&mut model, &vec![0.3; 2 * taps + 7]);
+            model.capture_settled();
+            let want = run(&mut model, &x);
+
+            // Stop mid-buffer, so the restore has stale samples on both sides of it.
+            run(&mut model, &x[..333]);
+            model.restore_settled();
+            assert_eq!(run(&mut model, &x), want, "{taps} taps");
+            model.restore_settled();
+            assert_eq!(run(&mut model, &x), want, "{taps} taps, second restore");
+
+            // `reset` is still the zero-filled state, whatever was captured.
+            model.reset();
+            let fresh = run(&mut Linear::new(&file).expect("build"), &x);
+            assert_eq!(run(&mut model, &x), fresh, "{taps} taps, reset");
+        }
+    }
+
+    #[test]
+    fn restore_settled_is_reset_when_the_model_settled_on_silence() {
+        // On its own a Linear settles with silence in its history, captured or not.
+        let weights = [1.0, 2.0, 3.0, 4.0, 0.5];
+        let file = linear_file(4, true, &weights);
+        let x = signal(64);
+        let fresh = run(&mut Linear::new(&file).expect("build"), &x);
+
+        let mut never_captured = Linear::new(&file).expect("build");
+        run(&mut never_captured, &x);
+        never_captured.restore_settled();
+        assert_eq!(run(&mut never_captured, &x), fresh);
+
+        let mut captured = Linear::new(&file).expect("build");
+        run(&mut captured, &[0.0; 9]);
+        captured.capture_settled();
+        assert!(captured.settled.is_empty(), "silence needs no copy");
+        run(&mut captured, &x);
+        captured.restore_settled();
+        assert_eq!(run(&mut captured, &x), fresh);
     }
 
     #[test]

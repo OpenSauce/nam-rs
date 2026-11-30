@@ -34,9 +34,10 @@ _Avoid_: Quality, level, tier
 ## Correctness
 
 **Parity**:
-Numeric agreement with the reference implementations: output within `1e-5` per sample for
-the same file and input. This is the sense used in the design contract and in the parity
-tests. Unqualified "parity" always means this.
+Numeric agreement with the reference implementations for the same file and input: an
+error-to-signal ratio of at most `1e-10`, and no sample off by more than `1e-4` (times the
+reference's peak where that is above 1). This is the sense used in the design contract and
+in the parity tests. Unqualified "parity" always means this.
 
 **Feature coverage**:
 How much of NAM Core's feature surface this crate implements. Distinct from Parity — a

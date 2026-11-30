@@ -45,7 +45,10 @@ use layer::{Layer, LayerDims, LayerWeights};
 const PREWARM_CHUNK: usize = 512;
 
 /// The longest receptive field a WaveNet may have, in samples. A config that adds up
-/// to more is refused with [`Error::ConfigTooLarge`] before anything is allocated.
+/// to more is refused with [`Error::ConfigTooLarge`] before the model allocates
+/// anything. (A model that is only too long together with its nested
+/// `condition_dsp` is found out once that nested model, which passed this check
+/// itself, has been built.)
 ///
 /// The receptive field is the one size in a WaveNet config that the weight count says
 /// nothing about, because a dilation costs no weights. Two costs at load follow from
@@ -62,8 +65,12 @@ const PREWARM_CHUNK: usize = 512;
 /// the prewarm of a network the size of the standard one takes about half a second
 /// on a desktop CPU.
 ///
-/// The sum starts from the nested `condition_dsp`'s prewarm length, so the ceiling
-/// holds for the whole chain and not for each model in it.
+/// Strictly, it is the prewarm length that is held to this: the same sum, started
+/// from the nested `condition_dsp`'s prewarm length where the receptive field starts
+/// from its receptive field. So the ceiling holds for the whole chain, not for each
+/// model in it. The two lengths differ only when an LSTM is nested: it has no
+/// receptive field but prewarms for half a second, so a WaveNet over an LSTM is
+/// refused at a receptive field that much below `2^20`.
 const MAX_RECEPTIVE_FIELD: usize = 1 << 20;
 
 /// The most convolution history one load may allocate, in `f32`s, counted over every
@@ -152,8 +159,8 @@ impl WaveNet {
     /// All allocation happens here. Fails if the architecture is unsupported, an
     /// activation is unknown, the layer-arrays do not fit together, or the flat
     /// weight blob does not match the config. Fails with [`Error::ConfigTooLarge`],
-    /// before allocating, if the receptive field or the convolution history the
-    /// config asks for is implausibly large.
+    /// without building the model, if the prewarm length or the convolution history
+    /// the config asks for is implausibly large; that error lists the ceilings.
     ///
     /// This is the raw constructor: the model starts from zero-filled history and is
     /// **not** prewarmed, so its first [`receptive_field`](Self::receptive_field)
@@ -189,12 +196,12 @@ impl WaveNet {
         check_unsupported_features(cfg)?;
         check_wiring(cfg)?;
 
-        // Bound the sizes the weight count cannot, before anything is allocated: a
-        // dilation costs no weights, so `expected_weight_count` lets any through.
-        // First the history this model and everything nested in it would allocate,
-        // then this model's own receptive field. (The receptive field is checked
-        // again below, once the nested `condition_dsp` is built and its length is
-        // known.)
+        // Bound the sizes the weight count cannot, before this model allocates
+        // anything: a dilation costs no weights, so `expected_weight_count` lets any
+        // through. First the history this model and everything nested in it would
+        // allocate, then this model's own receptive field. (The receptive field is
+        // checked again below, once the nested `condition_dsp` is built and its
+        // length is known.)
         check_history_budget(model)?;
         receptive_field(cfg, 1)?;
 
@@ -2121,6 +2128,96 @@ mod tests {
             WaveNet::new(&with_nested(half)),
             Err(Error::ConfigTooLarge)
         ));
+    }
+
+    #[test]
+    fn the_ceiling_is_on_the_prewarm_length_so_an_lstm_condition_dsp_counts() {
+        // An LSTM has no receptive field, but it prewarms for half a second: 24,000
+        // samples at 48 kHz. The outer WaveNet's prewarm starts from there.
+        let with_lstm = |dilation: usize| {
+            let mut outer = two_taps(dilation);
+            outer["config"]["condition_dsp"] = serde_json::json!({
+                "version": "0.5.4", "architecture": "LSTM", "sample_rate": 48000,
+                "config": {"input_size": 1, "hidden_size": 1, "num_layers": 1},
+                "weights": vec![0.0; 16]
+            });
+            parse(outer)
+        };
+        let fits = MAX_RECEPTIVE_FIELD - 24_000;
+
+        let wn = WaveNet::new(&with_lstm(fits)).expect("the prewarm is at the ceiling");
+        assert_eq!(wn.prewarm_samples(), MAX_RECEPTIVE_FIELD);
+        assert_eq!(wn.receptive_field(), fits);
+
+        // One more sample of reach is refused, with the receptive field still 24,000
+        // short of the ceiling. The same WaveNet without the LSTM loads.
+        assert!(matches!(
+            WaveNet::new(&with_lstm(fits + 1)),
+            Err(Error::ConfigTooLarge)
+        ));
+        assert!(WaveNet::new(&parse(two_taps(fits + 1))).is_ok());
+    }
+
+    /// What `ConfigTooLarge` promises is that the model that is too large is never
+    /// built, not that nothing is. A model that is too large on its own allocates
+    /// nothing. One that is too large only together with what comes before it (the
+    /// `condition_dsp` it starts from, or an earlier submodel of its container) is
+    /// found out after that part was built, and that part is within the ceilings.
+    #[test]
+    fn the_model_that_is_too_large_is_never_built() {
+        let half = MAX_RECEPTIVE_FIELD / 2;
+        // The convs are built on this thread, so the count is this load's alone.
+        let history_allocated_before_refusing = |model: &NamModel| {
+            conv::HISTORY_ALLOCATED.with(|total| total.set(0));
+            assert!(matches!(
+                crate::Model::from_nam(model),
+                Err(Error::ConfigTooLarge)
+            ));
+            conv::HISTORY_ALLOCATED.with(|total| total.get())
+        };
+        // `two_taps(half)` keeps one row of `2 * half` columns.
+        let one_model = 2 * half;
+        assert!(one_model <= MAX_HISTORY_FLOATS);
+
+        let alone = parse(two_taps(MAX_RECEPTIVE_FIELD));
+        assert_eq!(history_allocated_before_refusing(&alone), 0);
+
+        // Inside the ceiling apart, past it together: the nested model is built, the
+        // outer one is not.
+        let mut chained = two_taps(half);
+        chained["config"]["condition_dsp"] = two_taps(half);
+        assert_eq!(
+            history_allocated_before_refusing(&parse(chained)),
+            one_model
+        );
+
+        // A container whose second submodel is too large: the first is built.
+        let container = serde_json::json!({
+            "version": "0.7.0", "architecture": "SlimmableContainer",
+            "config": {"submodels": [
+                {"max_value": 0.5, "model": two_taps(half)},
+                {"max_value": 1.0, "model": two_taps(MAX_RECEPTIVE_FIELD)}
+            ]},
+            "weights": []
+        });
+        assert_eq!(
+            history_allocated_before_refusing(&parse(container)),
+            one_model
+        );
+
+        // The history budget is different: it is one sum over the whole file, taken
+        // before any of it is built. Each submodel here is fine on its own.
+        let longest = MAX_RECEPTIVE_FIELD - 1; // one row of `2 * longest` columns
+        let too_many = MAX_HISTORY_FLOATS / (2 * longest) + 1;
+        let submodels: Vec<_> = (0..too_many)
+            .map(|_| serde_json::json!({"max_value": 1.0, "model": two_taps(longest)}))
+            .collect();
+        let over_budget = serde_json::json!({
+            "version": "0.7.0", "architecture": "SlimmableContainer",
+            "config": {"submodels": submodels},
+            "weights": []
+        });
+        assert_eq!(history_allocated_before_refusing(&parse(over_budget)), 0);
     }
 
     /// NAM Core runs `wavenet_a2_feature_test.nam`. This crate refuses it, because its

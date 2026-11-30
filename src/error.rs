@@ -44,17 +44,28 @@ pub enum Error {
     },
 
     /// The `config` describes a model too large to build. Indicates a corrupt or
-    /// adversarial file rather than a real capture. It is returned before anything
-    /// is allocated, when any of these holds:
+    /// adversarial file rather than a real capture. It is returned when any of these
+    /// holds:
     ///
     /// - The declared dimensions imply a weight count that overflows `usize`.
-    /// - A WaveNet's receptive field, counted with the nested `condition_dsp` it
-    ///   starts from, is more than `2^20` samples (about 22 seconds at 48 kHz).
-    ///   Loading allocates that much history per channel and prewarms the model
-    ///   over that many samples.
+    /// - A WaveNet's prewarm length
+    ///   ([`Model::prewarm_samples`](crate::Model::prewarm_samples)) is more than
+    ///   `2^20` samples, about 22 seconds at 48 kHz. That is the WaveNet's receptive
+    ///   field, with the receptive field of a nested `condition_dsp` counted in. The
+    ///   one case where it is longer is an LSTM among the nested models: an LSTM has
+    ///   no receptive field but prewarms for half a second (24,000 samples at
+    ///   48 kHz), and that counts too. Such a model is refused at a receptive field
+    ///   that much below `2^20`. Loading keeps a receptive field of history per
+    ///   channel and runs the model over the prewarm length.
     /// - The convolution history of all the file's WaveNets together, every
     ///   submodel and nested `condition_dsp` included, is more than `2^26` values
     ///   (256 MiB).
+    ///
+    /// The model that is too large is never built: each check runs before that model
+    /// allocates anything. What the loader had already built by then, a nested
+    /// `condition_dsp` or the submodels that come before it in a container, passed
+    /// the same checks, so it is within the same ceilings; it is dropped with the
+    /// error.
     ///
     /// Real models are orders of magnitude below both ceilings: NAM's standard
     /// WaveNet has a receptive field of 4093 samples and keeps about 0.3 million

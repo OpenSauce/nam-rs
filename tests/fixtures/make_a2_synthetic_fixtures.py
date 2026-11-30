@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate synthetic A2 WaveNet parity fixtures, oracled by NAMCore v0.5.3.
+"""Generate synthetic A2 WaveNet parity fixtures, oracled by the pinned NAMCore oracle.
 
 One small standalone WaveNet per exotic A2 path (grouped conv, FiLM, GATED,
 BLENDED, head1x1, bottleneck<channels). For each case we author a `.nam` with

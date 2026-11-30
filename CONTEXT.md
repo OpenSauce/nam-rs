@@ -15,7 +15,7 @@ _Avoid_: Model file, profile, capture file
 The loaded, stateful thing that turns input samples into output samples. Constructed from a
 parsed file, allocates once, then runs on the audio thread. The type is `Model`. In
 prose, "model" means this and the thing on disk is a "`.nam` file".
-_Avoid_: Engine, runtime, inference object
+_Avoid_: Runtime, inference object
 
 **Architecture**:
 Which network the file declares — WaveNet, LSTM, or SlimmableContainer. Chosen by the

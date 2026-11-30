@@ -13,10 +13,11 @@ fn build_fixture(name: &str) -> Result<Model, Error> {
 }
 
 #[test]
-fn a2_max_features_are_rejected_not_run() {
-    // wavenet_a2_max.nam carries bottleneck/FiLM/groups/dict-activation etc.
+fn a2_feature_test_model_is_rejected_not_run() {
+    // wavenet_a2_feature_test.nam (wavenet_a2_max.nam before NAM Core v0.6.0) carries
+    // bottleneck/FiLM/groups/dict-activation etc.
     // It must error cleanly (UnsupportedFeature or WeightCountMismatch), never panic.
-    match build_fixture("wavenet_a2_max.nam") {
+    match build_fixture("wavenet_a2_feature_test.nam") {
         Err(Error::UnsupportedFeature(_))
         | Err(Error::WeightCountMismatch { .. })
         | Err(Error::UnsupportedActivation(_)) => {}

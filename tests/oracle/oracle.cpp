@@ -7,13 +7,16 @@
 //
 // By default the model is PREWARMED, which is NAMCore's own behaviour: Reset() runs
 // prewarm() (unconditionally at v0.5.3; by default, and switchable, since v0.5.4).
-// nam-rs starts from zero-filled history instead, so the two differ over the first
-// receptive_field samples and agree after it. Every committed oracle fixture was
-// generated this way; compare steady state only.
+// nam-rs's Model::from_nam prewarms too, so a default run matches it from the first
+// sample; tests/prewarm.rs compares every sample. (tests/parity.rs predates that and
+// still skips the receptive field.) The raw WaveNet::new / Lstm::new constructors do
+// not prewarm, so they differ from a default run over the startup transient. Every
+// committed oracle fixture was generated this way except the
+// expected_*_zero_init.json files.
 //
 // Set NAM_ORACLE_ZERO_INIT=1 to switch prewarm off and get zero-init streaming, which
-// matches nam-rs from the first sample. A prewarmed run matches nam-rs from the first
-// sample too, once nam-rs has called Model::prewarm().
+// is what Model::from_nam_without_prewarm (and the raw constructors) reproduce from
+// the first sample. The expected_*_zero_init.json fixtures were generated that way.
 //
 // The second form prints the model's GetPrewarmSamples() (a single integer) to stdout
 // and exits: the reference for nam-rs's Model::prewarm_samples().
@@ -23,6 +26,8 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -101,8 +106,11 @@ int main(int argc, char** argv)
   }
 
   // Write output as a flat JSON array of f32-precision values (the crate runs f32).
+  // max_digits10 (9 for float) is what it takes for every f32 to survive the trip
+  // through text; the stream's default of 6 significant digits rounds them.
   std::ofstream of(argv[3]);
   if (!of) { std::fprintf(stderr, "cannot open output %s\n", argv[3]); return 1; }
+  of << std::setprecision(std::numeric_limits<float>::max_digits10);
   of << "[";
   for (int i = 0; i < n; ++i)
   {

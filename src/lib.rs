@@ -195,9 +195,10 @@
 //!
 //! [`Model::from_nam`] returns a **prewarmed** model: one that has been settled
 //! against silence, so its first output samples are already what the model produces
-//! once it has been running. [`Model::reset`] returns it to exactly that state. This
-//! is what NAM Core does (its `Reset()` prewarms), and a model built here matches NAM
-//! Core from its first sample.
+//! once it has been running. [`Model::reset`] returns it to exactly that state. NAM
+//! Core prewarms in its `Reset()` too, by pushing silence onto whatever state the
+//! model is in, which for a model that settles within that silence comes to the same
+//! thing. A model built here matches NAM Core from its first sample.
 //!
 //! Why it matters: a network that starts from zero-filled history is not at rest.
 //! Its biases mean that silence does not leave the state at zero, so the opening
@@ -208,6 +209,15 @@
 //! receptive field for a WaveNet, half a second of audio for an LSTM). A Linear is the
 //! exception: silence leaves its zero-filled history as it is, so it starts settled
 //! and its prewarm length is `0`, as in NAM Core.
+//!
+//! There is one case where the starting state is not NAM Core's: an LSTM whose file
+//! states no `sample_rate` and whose stored initial state is not already settled. NAM
+//! Core pushes a single buffer of silence through such a model, of whatever size the
+//! host resets it with, so the state it starts from depends on the host. `nam-rs`
+//! settles the model for the half second it gives a 48 kHz file, which is the state
+//! NAM Core reaches when that buffer is long enough. The NAM plugin resets its
+//! models with a fixed buffer of 2048 samples. [`Lstm::prewarm_samples`] has the
+//! detail.
 //!
 //! That pass happens once, inside `from_nam`, off the audio thread. The settled state
 //! is kept, so `reset` copies it back instead of running the model again: it

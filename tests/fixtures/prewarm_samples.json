@@ -17,6 +17,7 @@
   "linear_short.nam": 0,
   "linear_short_bias.nam": 0,
   "lstm_unsettled.nam": 24000,
+  "lstm_unsettled_no_rate.nam": 1,
   "namcore_a2.nam": 6347,
   "namcore_a2.nam#0": 6347,
   "namcore_a2.nam#1": 6347,

@@ -42,6 +42,13 @@ sample; `tests/prewarm.rs` compares every sample. (Most of `tests/parity.rs` pre
 that and still skips the receptive field.) The raw `WaveNet::new` / `Lstm::new`
 constructors do not prewarm.
 
+The `Reset` is given a buffer as long as the input. NAMCore pushes its prewarm silence
+in whole buffers of that size, which makes no difference to a model it settles in
+full. It does for an LSTM whose file states no `sample_rate`: NAMCore's prewarm
+length is then 1, the model gets a single buffer of silence, and so the length of the
+input decides the state it starts from. `tests/fixtures/README.md`, "An LSTM that
+states no sample rate", has the measurements.
+
 Each output sample is written with 9 significant digits
 (`std::numeric_limits<float>::max_digits10`), enough for every f32 to survive the trip
 through text, so a fixture value parses back to exactly the f32 NAMCore computed.

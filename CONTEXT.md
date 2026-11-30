@@ -108,11 +108,12 @@ Linear in one need not rest at zero.
 **Prewarm**:
 Running silence through a model before real audio so that it starts Settled and the first
 block is clean. Distinct from Warmup, which is the transient that prewarming removes. Done
-at load and restored by a reset, as in NAM Core. Its length is the Receptive field for a
-WaveNet, half a second for an LSTM, and zero for a Linear. NAM Core's length for a
-Sequential is the sum of its children's, which is what `prewarm_samples()` reports; this
-crate runs the chain for its Receptive field on top of that, which is what it takes for
-every child to be Settled.
+at load, and a reset returns the model to the state it left. (NAM Core prewarms on reset
+too, by pushing more silence onto the state the model is in.) Its length is the Receptive
+field for a WaveNet, half a second for an LSTM, and zero for a Linear. NAM Core's length
+for a Sequential is the sum of its children's, which is what `prewarm_samples()` reports;
+this crate runs the chain for its Receptive field on top of that, which is what it takes
+for every child to be Settled.
 
 **Conditioning**:
 The side-chain signal fed to a WaveNet's layer arrays alongside the audio. Usually the input

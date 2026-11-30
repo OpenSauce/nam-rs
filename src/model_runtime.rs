@@ -482,9 +482,10 @@ impl Model {
     /// - **WaveNet:** its [`receptive_field`](Self::receptive_field). (Not when a
     ///   nested `condition_dsp` settles in more or fewer samples than its own
     ///   receptive field: longer over an LSTM, shorter over a Linear.)
-    /// - **LSTM:** half a second at [`expected_sample_rate`](Self::expected_sample_rate),
-    ///   so `24000` at 48 kHz. A file with no `sample_rate` counts as 48 kHz, where NAM
-    ///   Core, not knowing the rate, settles for a single buffer.
+    /// - **LSTM:** half a second at the sample rate the file states, so `24000` at
+    ///   48 kHz. A file that states none counts as 48 kHz. NAM Core reports `1` for
+    ///   such a file and pushes one buffer of the host's size, so there the two
+    ///   differ: see [`Lstm::prewarm_samples`].
     /// - **Linear:** `0`. Silence leaves its zero-filled history as it is, so it is
     ///   settled from the start.
     /// - **[`Slimmable`]:** the active submodel's length. `prewarm` itself settles

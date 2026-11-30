@@ -19,7 +19,7 @@ Core by less than −129 dBFS RMS, and by at most `1.3e-5` on any one sample.
 cargo add nam-rs
 ```
 
-MSRV: Rust 1.71.
+MSRV: Rust 1.77.
 
 ## Usage
 

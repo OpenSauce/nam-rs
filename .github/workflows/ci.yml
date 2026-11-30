@@ -35,3 +35,23 @@ jobs:
 
       - name: Doc tests
         run: cargo test --doc
+
+  msrv:
+    # Builds the library on the oldest Rust the crate claims to support, so a
+    # dependency update that raises the real floor fails here instead of going
+    # unnoticed. Keep the toolchain in step with `rust-version` in Cargo.toml.
+    name: msrv (1.77)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust 1.77
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.77"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check
+        run: cargo check --locked

@@ -83,8 +83,8 @@ pub struct NamModel {
     pub architecture: String,
     /// Architecture-specific configuration (dispatched on [`Self::architecture`]).
     pub config: ModelConfig,
-    /// Flat weight blob. The final element is `head_scale` (see NAM
-    /// `export_weights`). Stored as `f32` to match NAM Core's inference precision.
+    /// Flat weight blob, in NAM's `export_weights` order. A WaveNet's final element
+    /// is `head_scale`. Stored as `f32` to match NAM Core's inference precision.
     pub weights: Vec<f32>,
     /// Training sample rate. Absent in older files; see [`Self::expected_sample_rate`].
     pub sample_rate: Option<f64>,

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Validate the NAMCore oracle against the committed torch-generated A1 fixture.
 
-Both engines are zero-init streaming, so we compare steady-state (skip the
-receptive field) within 1e-5 — the same convention as tests/parity.rs.
+Compared in steady state (skipping the receptive field) within 1e-5 — the same
+convention as tests/parity.rs.
 Exits non-zero (with a max-error report) if they disagree.
 """
 import json

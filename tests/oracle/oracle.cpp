@@ -1,10 +1,20 @@
 // tests/oracle/oracle.cpp
 // Usage: oracle <model.nam> <input.json> <output.json>
-// Reads input.json (a flat JSON array of numbers), runs the model with a fresh
-// Reset and NO prewarm (zero-init streaming, matching nam-rs), writes output.json
-// (a flat JSON array). NAM_SAMPLE is double by default in NAMCore.
+// Reads input.json (a flat JSON array of numbers), runs the model after a fresh
+// Reset, writes output.json (a flat JSON array). NAM_SAMPLE is double by default in
+// NAMCore.
+//
+// By default the model is PREWARMED, which is NAMCore's own behaviour: Reset() runs
+// prewarm() (unconditionally at v0.5.3; by default, and switchable, since v0.5.4).
+// nam-rs starts from zero-filled history instead, so the two differ over the first
+// receptive_field samples and agree after it. Every committed oracle fixture was
+// generated this way; compare steady state only.
+//
+// Set NAM_ORACLE_ZERO_INIT=1 to switch prewarm off and get zero-init streaming, which
+// matches nam-rs from the first sample.
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -50,14 +60,21 @@ int main(int argc, char** argv)
   std::vector<double> input = parse_json_array(ss.str());
   const int n = static_cast<int>(input.size());
 
+  // Opt-in zero-init: while this guard lives, every DSP constructed below (submodels
+  // and condition DSPs included) starts with prewarm-on-reset off.
+  const char* zero_init_env = std::getenv("NAM_ORACLE_ZERO_INIT");
+  const bool zero_init = zero_init_env != nullptr && std::string(zero_init_env) == "1";
+  nam::ScopedPrewarmOnResetDefault prewarm_default(!zero_init);
+
   // Load model.
   std::unique_ptr<nam::DSP> model;
   try { model = nam::get_dsp(std::filesystem::path(argv[1])); }
   catch (const std::exception& e) { std::fprintf(stderr, "get_dsp failed: %s\n", e.what()); return 1; }
   if (!model) { std::fprintf(stderr, "get_dsp returned null\n"); return 1; }
 
-  // Zero-init streaming pass: fresh Reset sized to the whole buffer, NO prewarm.
+  // Fresh Reset sized to the whole buffer. Reset() prewarms unless zero-init was asked for.
   std::vector<double> output(static_cast<size_t>(n), 0.0);
+  model->SetPrewarmOnReset(!zero_init);
   model->Reset(model->GetExpectedSampleRate(), n > 0 ? n : 1);
   if (n > 0)
   {

@@ -27,6 +27,16 @@ def run_oracle(model_path: str, input_values) -> list:
             return json.load(f)
 
 
+def prewarm_samples(model_path: str) -> int:
+    """NAMCore's GetPrewarmSamples() for a model: the reference prewarm length."""
+    if not os.path.exists(ORACLE):
+        raise FileNotFoundError(f"oracle binary not found at {ORACLE}; run tests/oracle/build.sh")
+    out = subprocess.run(
+        [ORACLE, "--prewarm-samples", model_path], check=True, capture_output=True, text=True
+    )
+    return int(out.stdout.strip())
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 4:
         print("usage: oracle_gen.py <model.nam> <input.json> <output.json>", file=sys.stderr)

@@ -24,10 +24,16 @@ engine nam-rs ports.
     python3 tests/oracle/oracle_gen.py <model.nam> <input.json> <output.json>
 
 The harness runs a fresh `Reset`, which **prewarms** the model: that is NAMCore's
-own behaviour, and every committed oracle fixture was generated that way. nam-rs
-starts from zero-filled history instead, so the two differ over the first
-`receptive_field` samples. Compare steady-state (skip the receptive field), as
-`tests/parity.rs` does.
+own behaviour, and every committed oracle fixture was generated that way. A fresh
+nam-rs model starts from zero-filled history instead, so the two differ over the first
+`receptive_field` samples. Either compare steady-state (skip the receptive field), as
+`tests/parity.rs` does, or call `Model::prewarm()` first and compare every sample, as
+`tests/prewarm.rs` does.
+
+The harness also reports NAMCore's prewarm length, the reference for
+`Model::prewarm_samples()`:
+
+    tests/oracle/build/oracle --prewarm-samples <model.nam>   # prints one integer
 
 For zero-init streaming, which matches nam-rs from the first sample, switch prewarm
 off:

@@ -40,6 +40,12 @@ These files pin nam-rs to the reference NAM WaveNet forward pass.
 | `a2_layer1x1_film_gated.nam`    | Self-generated synthetic A2, oracled by NAMCore v0.6.0: `layer1x1_post_film` (shift) active under `gating_mode=["gated"]`, Sigmoid secondary, channels=4. Needs a v0.6.0+ oracle, as above. |
 | `input_a2_*.json`               | Deterministic input (4096 samples) for each `a2_*.nam`. |
 | `expected_a2_*.json`            | NAMCore oracle output for each `a2_*.nam` (steady-state parity ≤1e-5). Generated on v0.5.3 and reproduced bit for bit by v0.6.0, except the two `a2_layer1x1_film_*` cases, which are v0.6.0 output. |
+| `prewarm_samples.json`          | NAMCore v0.6.0 `GetPrewarmSamples()` for every fixture model nam-rs builds, and for each container submodel (`<file>#<index>`). Reference for `Model::prewarm_samples()` (`make_prewarm_fixtures.py`). |
+| `expected_lstm_prewarmed.json`, `expected_lstm_standard_prewarmed.json` | NAMCore v0.6.0 **prewarmed** oracle output for the two LSTM models on their existing inputs (`make_prewarm_fixtures.py`). |
+| `lstm_unsettled.nam`            | `reference_lstm.nam` with its exported initial hidden/cell state overwritten, so it does not start settled (`make_prewarm_fixtures.py`). The stock LSTM files start settled, which makes prewarm a no-op on them; this one is 0.56 off without prewarm. |
+| `expected_lstm_unsettled_prewarmed.json` | NAMCore v0.6.0 prewarmed oracle output for `lstm_unsettled.nam` on `input_lstm.json`. |
+| `condition_dsp_lstm.nam`        | `condition_dsp_mono.nam` with its nested `condition_dsp` swapped for `reference_lstm.nam` (`make_prewarm_fixtures.py`): the one shape whose prewarm length (24010) exceeds its receptive field. |
+| `expected_condition_dsp_lstm_prewarmed.json` | NAMCore v0.6.0 prewarmed oracle output for `condition_dsp_lstm.nam` on `input_lstm.json`. |
 
 ## LSTM fixtures
 
@@ -147,6 +153,12 @@ These agree once the receptive field fills, but differ over the startup transien
 nam-rs matches canonical torch NAM to ~`1.5e-7`. nam-rs deliberately follows the
 streaming convention because a real-time `process_buffer` cannot pre-pad an unbounded
 stream; the numpy fallback follows it too.
+
+`Model::prewarm()` removes the difference: pushing `prewarm_samples()` zeros through
+a fresh model is the streaming equivalent of torch's zero pre-padding, and it is what
+NAM Core's `Reset()` does. `tests/prewarm.rs` prewarms and then compares **every**
+sample, with no skip, against the torch fixtures and against the NAMCore oracle
+outputs (which are prewarmed runs).
 
 ## Layering of validation
 

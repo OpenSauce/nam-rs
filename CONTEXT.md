@@ -4,18 +4,18 @@ The vocabulary of NAM inference as this crate exposes it. Where NAM's own source
 with each other — the Python trainer, NAM Core, and the TONE3000 catalogue all name things
 slightly differently — this file records which sense wins here.
 
-## The file and the engine
+## The file and the model
 
 **`.nam` file**:
 The exported artefact: an architecture name, a configuration, and one flat array of weights.
-Inert on its own. Parsed into `NamModel`.
+Inert on its own. Parsed into `NamModel`, which is still the file and not yet a Model.
 _Avoid_: Model file, profile, capture file
 
-**Engine**:
+**Model**:
 The loaded, stateful thing that turns input samples into output samples. Constructed from a
-parsed file, allocates once, then runs on the audio thread. The type is still named `Model`
-until the agreed rename lands (#54), since "model" already names the file.
-_Avoid_: Runtime (collides with async runtimes), inference object
+parsed file, allocates once, then runs on the audio thread. The type is `Model`. In
+prose, "model" means this and the thing on disk is a "`.nam` file".
+_Avoid_: Engine, runtime, inference object
 
 **Architecture**:
 Which network the file declares — WaveNet, LSTM, or SlimmableContainer. Chosen by the
@@ -27,7 +27,7 @@ file is either a single WaveNet using the newer feature set or a SlimmableContai
 generation label, not an Architecture.
 
 **Submodel**:
-One complete, standalone engine inside a SlimmableContainer. A container's submodels may
+One complete, standalone model inside a SlimmableContainer. A container's submodels may
 mix architectures. A submodel is a whole model, not a layer or a slice of one.
 _Avoid_: Variant, sub-network, branch
 
@@ -86,23 +86,23 @@ How many past samples the output depends on. A WaveNet's follows from its dilati
 kernel sizes; an LSTM's is `0`.
 
 **Warmup**:
-The startup transient while an engine's state fills from nothing. A property of the engine's
+The startup transient while a model's state fills from nothing. A property of the model's
 history, not of the audio.
 
 **Settled**:
-At rest: the state an engine reaches once silence has run through it for long enough that
+At rest: the state a model reaches once silence has run through it for long enough that
 more silence changes nothing. Not the same as zero-filled, because biases keep a silent
 network's state away from zero.
 
 **Prewarm**:
-Running silence through an engine before real audio so that it starts Settled and the first
+Running silence through a model before real audio so that it starts Settled and the first
 block is clean. Distinct from Warmup, which is the transient that prewarming removes. Done
 at load and restored by a reset, as in NAM Core. Its length is the Receptive field for a
 WaveNet and half a second for an LSTM.
 
 **Conditioning**:
 The side-chain signal fed to a WaveNet's layer arrays alongside the audio. Usually the input
-signal itself; a `condition_dsp` replaces it with the output of a nested engine.
+signal itself; a `condition_dsp` replaces it with the output of a nested model.
 
 **Block**:
 One host buffer's worth of samples, processed in a single call. The real-time-safe unit of

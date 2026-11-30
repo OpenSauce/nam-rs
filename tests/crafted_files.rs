@@ -408,6 +408,136 @@ fn an_lstm_layer_count_the_weights_cannot_back_is_an_error_not_a_hang() {
     }
 }
 
+// ---- Shapes NAM Core refuses outright ----
+//
+// These did not panic here, but NAM Core will not build them, so there is no
+// reference output for whatever this crate would compute from them.
+
+/// A one-array A2 WaveNet, two channels wide, with `extra` keys added to the array.
+fn a2_wavenet(extra: Value) -> Value {
+    let mut layer = json!({
+        "input_size": 1, "condition_size": 1, "channels": 2,
+        "kernel_size": 2, "dilations": [1], "activation": "Tanh",
+        "head": {"out_channels": 1, "kernel_size": 1, "bias": false}
+    });
+    for (key, value) in extra.as_object().expect("extra keys") {
+        layer[key.as_str()] = value.clone();
+    }
+    json!({
+        "version": "0.7.0",
+        "architecture": "WaveNet",
+        "config": { "layers": [layer], "head": null, "head_scale": 1.0 },
+        "weights": []
+    })
+}
+
+fn loads_and_runs(model: &NamModel, what: &str) {
+    let mut built = Model::from_nam(model).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    let mut buf = [0.25_f32; 64];
+    built.process_buffer(&mut buf);
+    assert!(buf.iter().all(|y| y.is_finite()), "{what}");
+}
+
+#[test]
+fn a_layer_without_its_1x1_needs_a_bottleneck_as_wide_as_its_channels() {
+    // With `layer1x1` inactive the bottleneck's output is the residual as it stands,
+    // so it has to be `channels` wide. NAM Core: "When layer1x1.active is false,
+    // bottleneck must equal channels".
+    for bottleneck in [1, 3] {
+        let model = with_the_weights_it_asks_for(a2_wavenet(json!({
+            "bottleneck": bottleneck, "layer1x1": {"active": false, "groups": 1}
+        })));
+        assert_unsupported(
+            &model,
+            &format!("inactive layer1x1, bottleneck {bottleneck}"),
+        );
+    }
+
+    let model = with_the_weights_it_asks_for(a2_wavenet(json!({
+        "bottleneck": 2, "layer1x1": {"active": false, "groups": 1}
+    })));
+    loads_and_runs(&model, "inactive layer1x1, bottleneck == channels");
+    let model = with_the_weights_it_asks_for(a2_wavenet(json!({
+        "bottleneck": 1, "layer1x1": {"active": true, "groups": 1}
+    })));
+    loads_and_runs(&model, "active layer1x1, bottleneck < channels");
+}
+
+#[test]
+fn a_film_on_a_layer1x1_that_is_not_there_is_an_error() {
+    // NAM Core: "layer1x1_post_film cannot be active when layer1x1 is not active".
+    let film = json!({"active": true, "shift": true, "groups": 1});
+    let model = with_the_weights_it_asks_for(a2_wavenet(json!({
+        "layer1x1": {"active": false, "groups": 1}, "layer1x1_post_film": film
+    })));
+    assert_unsupported(&model, "layer1x1_post_film on an inactive layer1x1");
+
+    let model = with_the_weights_it_asks_for(a2_wavenet(json!({
+        "layer1x1": {"active": true, "groups": 1}, "layer1x1_post_film": film
+    })));
+    loads_and_runs(&model, "layer1x1_post_film on an active layer1x1");
+}
+
+/// `slimmable_container.nam` (max_values 0.33, 0.66, 1.0) with other thresholds.
+fn container_with_max_values(max_values: [f64; 3]) -> NamModel {
+    let mut file = fixture("slimmable_container.nam");
+    for (i, v) in max_values.into_iter().enumerate() {
+        file["config"]["submodels"][i]["max_value"] = json!(v);
+    }
+    parse(&file)
+}
+
+#[test]
+fn container_thresholds_must_ascend_and_reach_one() {
+    // NAM Core: "submodels must be sorted by ascending max_value" (strictly), and
+    // "last submodel max_value must be >= 1.0". Out of order, a submodel cannot be
+    // reached by the width dial at all.
+    for (max_values, what) in [
+        ([0.66, 0.33, 1.0], "out of order"),
+        ([0.33, 0.33, 1.0], "a repeated threshold"),
+        ([0.33, 1.0, 0.66], "the last one below its neighbour"),
+        ([0.33, 0.66, 0.99], "the last one below 1.0"),
+    ] {
+        assert_unsupported(&container_with_max_values(max_values), what);
+    }
+    for max_values in [[0.33, 0.66, 1.0], [0.1, 0.2, 5.0]] {
+        Model::from_nam(&container_with_max_values(max_values))
+            .unwrap_or_else(|e| panic!("{max_values:?}: {e:?}"));
+    }
+}
+
+#[test]
+fn container_submodels_must_share_the_container_sample_rate() {
+    // NAM Core: "submodel sample rate mismatch". A rate that a file does not state
+    // is unknown and matches anything, on either side.
+    let with_rates = |container: Value, submodel: Value| {
+        fn set_rate(target: &mut Value, rate: Value) {
+            match rate {
+                Value::Null => {
+                    target.as_object_mut().unwrap().remove("sample_rate");
+                }
+                rate => target["sample_rate"] = rate,
+            }
+        }
+        let mut file = fixture("slimmable_container.nam");
+        set_rate(&mut file, container);
+        set_rate(&mut file["config"]["submodels"][1]["model"], submodel);
+        parse(&file)
+    };
+    assert_unsupported(
+        &with_rates(json!(48000), json!(44100)),
+        "a 44.1 kHz submodel in a 48 kHz container",
+    );
+    for (container, submodel) in [
+        (json!(48000), json!(48000)),
+        (json!(48000), Value::Null),
+        (Value::Null, json!(44100)),
+    ] {
+        Model::from_nam(&with_rates(container.clone(), submodel.clone()))
+            .unwrap_or_else(|e| panic!("container {container}, submodel {submodel}: {e:?}"));
+    }
+}
+
 #[test]
 fn every_committed_fixture_still_loads() {
     // The ceilings must sit far above every real model, and the wiring checks must

@@ -765,6 +765,10 @@ fn check_unsupported_features(cfg: &WaveNetConfig) -> Result<(), Error> {
 ///   pairing ("Do not use post-head 1x1 FiLM if there is no head 1x1"). Here the
 ///   FiLM's weights would be counted against a `head1x1.out_channels` that the
 ///   inactive 1×1 never applies, and the layer would then size the FiLM differently.
+/// - **A layer with no layer 1×1.** The bottleneck's output is then the residual as
+///   it stands, so NAMCore requires `bottleneck == channels`, and refuses a
+///   `layer1x1_post_film`, which would have nothing to condition. This crate used to
+///   load both and compute something NAMCore has no output to compare with.
 fn check_wiring(cfg: &WaveNetConfig) -> Result<(), Error> {
     let mut fed = cfg.in_channels;
     for (i, la) in cfg.layers.iter().enumerate() {
@@ -772,6 +776,20 @@ fn check_wiring(cfg: &WaveNetConfig) -> Result<(), Error> {
             return Err(Error::UnsupportedFeature(format!(
                 "layer-array {i} has a head1x1_post_film but no active head1x1"
             )));
+        }
+        if !la.layer1x1.active {
+            if la.bottleneck != la.channels {
+                return Err(Error::UnsupportedFeature(format!(
+                    "layer-array {i} has no active layer1x1, so its bottleneck ({}) must \
+                     equal its channels ({})",
+                    la.bottleneck, la.channels
+                )));
+            }
+            if la.layer1x1_post_film.active {
+                return Err(Error::UnsupportedFeature(format!(
+                    "layer-array {i} has a layer1x1_post_film but no active layer1x1"
+                )));
+            }
         }
         if la.input_size != fed {
             let source = match i {
@@ -2210,7 +2228,7 @@ mod tests {
         let longest = MAX_RECEPTIVE_FIELD - 1; // one row of `2 * longest` columns
         let too_many = MAX_HISTORY_FLOATS / (2 * longest) + 1;
         let submodels: Vec<_> = (0..too_many)
-            .map(|_| serde_json::json!({"max_value": 1.0, "model": two_taps(longest)}))
+            .map(|i| serde_json::json!({"max_value": 1.0 + i as f64, "model": two_taps(longest)}))
             .collect();
         let over_budget = serde_json::json!({
             "version": "0.7.0", "architecture": "SlimmableContainer",
@@ -2375,7 +2393,7 @@ mod tests {
         let longest = MAX_RECEPTIVE_FIELD - 1;
         let container = |n: usize| {
             let submodels: Vec<_> = (0..n)
-                .map(|_| serde_json::json!({"max_value": 1.0, "model": two_taps(longest)}))
+                .map(|i| serde_json::json!({"max_value": 1.0 + i as f64, "model": two_taps(longest)}))
                 .collect();
             parse(serde_json::json!({
                 "version": "0.7.0", "architecture": "SlimmableContainer",

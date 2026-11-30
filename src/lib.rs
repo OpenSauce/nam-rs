@@ -115,7 +115,9 @@
 //! with no `condition_dsp`, with the mono input), a layer array whose `input_size` is
 //! not the channel count of the array before it, a convolution or LSTM with no
 //! channels, grouped convolutions whose channel counts are not divisible by the group
-//! count, a container with no submodels, and similar.
+//! count, a layer with no `layer1x1` whose bottleneck is not as wide as its channels,
+//! a container with no submodels, one whose `max_value`s do not ascend to at least
+//! 1.0, or one with a submodel at another sample rate, and similar.
 //!
 //! So is a file that describes a model far larger than any real one. A WaveNet whose
 //! dilations add up to an enormous receptive field, for instance, fails with

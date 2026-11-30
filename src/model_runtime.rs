@@ -3,7 +3,7 @@
 
 use crate::error::Error;
 use crate::lstm::Lstm;
-use crate::model::{ModelConfig, NamModel};
+use crate::model::{ModelConfig, NamModel, SlimmableConfig};
 use crate::wavenet::WaveNet;
 
 /// A runnable NAM model of any supported architecture.
@@ -87,16 +87,12 @@ impl Slimmable {
     /// in NAM Core, because the last submodel takes every value the others do not:
     /// its own `max_value` is not a boundary the dial can cross.
     ///
-    /// The values are the file's own, unmodified. A well-formed file lists its
-    /// submodels in ascending `max_value` order, so the breakpoints ascend too.
-    /// Breakpoint `i` is then the smallest value for which
+    /// The values are the file's own, unmodified, and they ascend: like NAM Core,
+    /// [`Model::from_nam`] refuses a container whose `max_value`s are not in strictly
+    /// ascending order. Breakpoint `i` is therefore the smallest value for which
     /// [`set_slim_size`](Self::set_slim_size) activates submodel `i + 1`, and
     /// anything below it activates an earlier submodel: a host can use them to snap
     /// a width control to the submodel boundaries, or to label its steps.
-    ///
-    /// This crate does not enforce that ordering at load (NAM Core refuses such a
-    /// file). On a file that breaks it the breakpoints are out of order too, and a
-    /// submodel can be unreachable by dial value.
     ///
     /// Borrows the stored thresholds: no allocation, real-time-safe.
     pub fn size_breakpoints(&self) -> &[f32] {
@@ -259,6 +255,7 @@ impl Model {
                 if cfg.submodels.is_empty() {
                     return Err(Error::UnsupportedFeature("empty SlimmableContainer".into()));
                 }
+                check_container(model, cfg)?;
                 // Every submodel is built, so they share one history budget: check
                 // the sum before building any. (Each WaveNet submodel then checks
                 // its own receptive field as it is built.)
@@ -573,6 +570,50 @@ const _: () = {
     let _ = assert_send_sync::<Slimmable>;
 };
 
+/// Refuse a container NAM Core's `ContainerModel` constructor refuses, with
+/// [`Error::UnsupportedFeature`]:
+///
+/// - **`max_value`s out of order.** They must ascend strictly. The dial picks the
+///   first submodel whose `max_value` exceeds it, so out of order (or repeated) a
+///   submodel can never be picked.
+/// - **A last `max_value` below 1.0.** The dial runs to 1.0, and the last submodel
+///   is the full one.
+/// - **A submodel at another sample rate.** Every submodel runs on the same audio.
+///   A rate a file does not state is unknown and matches anything, on either side,
+///   as in NAM Core.
+fn check_container(model: &NamModel, cfg: &SlimmableConfig) -> Result<(), Error> {
+    for (i, pair) in cfg.submodels.windows(2).enumerate() {
+        if pair[1].max_value <= pair[0].max_value {
+            return Err(Error::UnsupportedFeature(format!(
+                "SlimmableContainer submodels must be in ascending max_value order \
+                 (submodel {} has {}, after {})",
+                i + 1,
+                pair[1].max_value,
+                pair[0].max_value
+            )));
+        }
+    }
+    if let Some(last) = cfg.submodels.last() {
+        if last.max_value < 1.0 {
+            return Err(Error::UnsupportedFeature(format!(
+                "the last SlimmableContainer submodel must have max_value >= 1.0 (it has {})",
+                last.max_value
+            )));
+        }
+    }
+    if let Some(rate) = model.sample_rate {
+        for (i, sm) in cfg.submodels.iter().enumerate() {
+            if sm.model.sample_rate.is_some_and(|sub| sub != rate) {
+                return Err(Error::UnsupportedFeature(format!(
+                    "SlimmableContainer submodel {i} has a different sample rate from \
+                     the container ({rate} Hz)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,7 +649,6 @@ mod tests {
         "config": { "submodels": [
             { "max_value": 1.0, "model": {
                 "version": "0.5.4", "architecture": "LSTM",
-                "sample_rate": 96000,
                 "metadata": {"loudness": -99.0, "input_level_dbu": 98.0, "output_level_dbu": 97.0},
                 "config": { "input_size": 1, "hidden_size": 1, "num_layers": 1 },
                 "weights": [1.0,0.0, 0.0,0.0, 2.0,0.0, 0.0,0.0, 0.0,0.0,0.0,0.0, 0.0, 0.0, 3.0, 0.5]
@@ -862,7 +902,7 @@ mod tests {
         assert_eq!(
             model.expected_sample_rate(),
             44100.0,
-            "must be the container's sample_rate, not the submodel's 96000"
+            "must be the container's sample_rate, not the 48 kHz default of the submodel, which states none"
         );
         assert_eq!(
             model.loudness(),

@@ -10,7 +10,7 @@ mod cell;
 use cell::LstmCell;
 
 use crate::error::Error;
-use crate::model::{LstmConfig, ModelConfig, NamModel};
+use crate::model::{LstmConfig, ModelConfig, NamModel, DEFAULT_SAMPLE_RATE};
 use crate::reader::Reader;
 
 /// A ready-to-run LSTM, all scratch pre-allocated in [`Lstm::new`].
@@ -31,6 +31,8 @@ pub struct Lstm {
     pub(crate) output_level_dbu: Option<f32>,
     /// The expected sample rate of the model
     pub(crate) expected_sample_rate: f64,
+    /// Samples of silence [`Lstm::prewarm`] pushes. See [`Lstm::prewarm_samples`].
+    prewarm_samples: usize,
     /// Whether [`Lstm::capture_settled`] has run, i.e. whether there is a settled
     /// state for [`Lstm::restore_settled`] to copy back.
     settled_captured: bool,
@@ -108,6 +110,11 @@ impl Lstm {
             buf_a: vec![0.0; h.max(1)],
             buf_b: vec![0.0; h.max(1)],
             expected_sample_rate: model.expected_sample_rate(),
+            // From the rate the file states. One NAM Core takes as unknown, an absent
+            // `sample_rate` or `-1`, counts as the default.
+            prewarm_samples: prewarm_samples_at(
+                model.known_sample_rate().unwrap_or(DEFAULT_SAMPLE_RATE),
+            ),
             settled_captured: false,
             loudness: model.loudness(),
             input_level_dbu: model.input_level_dbu(),
@@ -191,24 +198,33 @@ impl Lstm {
     }
 
     /// How many samples of silence [`Lstm::prewarm`] pushes: half a second at the
-    /// model's [expected sample rate](crate::Model::expected_sample_rate), which is
-    /// NAM Core's rule for an LSTM.
+    /// sample rate the file states, which is NAM Core's rule for an LSTM.
     ///
-    /// A file without a `sample_rate` counts as 48 kHz here, as it does everywhere
-    /// else in this crate, so the answer is `24000`. NAM Core does not know the rate
-    /// of such a file and settles for a single buffer instead.
+    /// **A file that states no rate** is where this crate knowingly departs from NAM
+    /// Core. A file with no `sample_rate` counts as 48 kHz here, as it does
+    /// everywhere else in this crate, and so does one that states `-1`, NAM Core's
+    /// value for a rate it does not know. The answer for both is `24000`.
+    ///
+    /// NAM Core's `GetPrewarmSamples()` is `1` for such a file, and because it pushes
+    /// silence a whole buffer at a time, what the model gets is one buffer of the
+    /// size the host passed to `Reset`. Its starting state therefore depends on the
+    /// host: settled if that buffer is long enough for the model, and only part of
+    /// the way there if not. No fixed count can follow that, and a model built here
+    /// is never told a buffer size. The half second gives the state NAM Core itself
+    /// reaches with a long buffer, so the two match from the first sample there and
+    /// differ, over the opening samples, where NAM Core has not settled.
+    ///
+    /// It shows only on a file whose stored initial state is not already settled,
+    /// and the trainer exports a settled one. To reproduce NAM Core at a given
+    /// buffer size, build with
+    /// [`Model::from_nam_without_prewarm`](crate::Model::from_nam_without_prewarm)
+    /// and push one buffer of silence.
     ///
     /// The result is always at least `1` and never more than half a second at
     /// 768 kHz, so a nonsensical sample rate in a file cannot make
     /// [`Lstm::prewarm`] run without end.
     pub fn prewarm_samples(&self) -> usize {
-        let samples = 0.5 * self.expected_sample_rate;
-        // Written as a negated `>=` so that NaN lands here too.
-        #[allow(clippy::neg_cmp_op_on_partial_ord)]
-        if !(samples >= 1.0) {
-            return 1;
-        }
-        (samples as usize).min(MAX_PREWARM_SAMPLES)
+        self.prewarm_samples
     }
 
     /// Settle the recurrent state against silence by pushing
@@ -224,6 +240,17 @@ impl Lstm {
 /// Upper bound on [`Lstm::prewarm_samples`]: half a second at 768 kHz, well above
 /// any real audio rate.
 const MAX_PREWARM_SAMPLES: usize = 384_000;
+
+/// Half a second at `sample_rate`, held to `1..=MAX_PREWARM_SAMPLES`.
+fn prewarm_samples_at(sample_rate: f64) -> usize {
+    let samples = 0.5 * sample_rate;
+    // Written as a negated `>=` so that NaN lands here too.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    if !(samples >= 1.0) {
+        return 1;
+    }
+    (samples as usize).min(MAX_PREWARM_SAMPLES)
+}
 
 /// Number of `f32`s the LSTM `config` implies in the flat weight blob.
 ///

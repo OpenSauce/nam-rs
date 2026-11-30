@@ -131,8 +131,8 @@ input sets the row. The two committed outputs are the 2048 row, which
 `from_nam_lstm_stating_no_sample_rate_matches_a_settled_namcore_from_sample_zero`
 holds nam-rs to from the first sample, and the 64 row, which
 `namcore_pushes_one_host_buffer_through_an_lstm_stating_no_sample_rate` pins as the
-difference. `"sample_rate": -1` is NAM Core's own value for an unknown rate, and it
-runs such a file as one with no key.
+difference. `"sample_rate": -1` is NAM Core's own value for an unknown rate, and both
+implementations run such a file as one with no key.
 
 ## LSTM fixtures
 

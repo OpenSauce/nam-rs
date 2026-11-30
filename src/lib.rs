@@ -193,6 +193,14 @@
 //! exception: silence leaves its zero-filled history as it is, so it starts settled
 //! and its prewarm length is `0`, as in NAM Core.
 //!
+//! There is one case where the starting state is not NAM Core's: an LSTM whose file
+//! states no `sample_rate` and whose stored initial state is not already settled. NAM
+//! Core pushes a single buffer of silence through such a model, of whatever size the
+//! host resets it with, so the state it starts from depends on the host. `nam-rs`
+//! settles the model for the half second it gives a 48 kHz file, which is the state
+//! NAM Core reaches when that buffer is long enough. [`Lstm::prewarm_samples`] has
+//! the detail.
+//!
 //! That pass happens once, inside `from_nam`, off the audio thread. The settled state
 //! is kept, so `reset` copies it back instead of running the model again: it
 //! allocates nothing and is cheap enough for the audio thread. For a

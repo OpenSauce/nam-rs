@@ -409,6 +409,93 @@ fn namcore_pushes_one_host_buffer_through_an_lstm_stating_no_sample_rate() {
     );
 }
 
+/// `"sample_rate": -1` is NAM Core's own value for a rate it does not know, and it
+/// runs a file that states it exactly as it runs one with no key
+/// (`make_prewarm_fixtures.py` checks that on the oracle). So the same reference
+/// holds, and `from_nam` settles such a file the same way.
+#[test]
+fn from_nam_lstm_stating_sample_rate_minus_one_is_run_as_one_stating_none() {
+    let mut nam = parse("lstm_unsettled_no_rate.nam");
+    nam.sample_rate = Some(-1.0);
+    assert_matches_settled_namcore_from_sample_zero("sample_rate -1", &nam);
+}
+
+/// Set `sample_rate` on a file and on every model nested in it, or remove it.
+fn set_sample_rate(model: &mut serde_json::Value, rate: Option<f64>) {
+    let fields = model.as_object_mut().expect("a model is a JSON object");
+    match rate {
+        Some(rate) => fields.insert("sample_rate".into(), rate.into()),
+        None => fields.remove("sample_rate"),
+    };
+    let config = &mut model["config"];
+    if config.get("condition_dsp").is_some_and(|c| c.is_object()) {
+        set_sample_rate(&mut config["condition_dsp"], rate);
+    }
+    if let Some(submodels) = config.get_mut("submodels").and_then(|s| s.as_array_mut()) {
+        for submodel in submodels {
+            set_sample_rate(&mut submodel["model"], rate);
+        }
+    }
+}
+
+/// An LSTM whose rate NAM Core takes as unknown, no `sample_rate` or `-1`, is
+/// prewarmed as the same LSTM stating 48 kHz is, wherever it sits: on its own, as a
+/// WaveNet's `condition_dsp`, and as a container's submodel. Same prewarm length,
+/// and the same output bit for bit.
+///
+/// The LSTM is `lstm_unsettled.nam`, so a prewarm that stopped short would show: the
+/// 1 sample NAM Core reports leaves it 0.56 away on its own.
+#[test]
+fn an_lstm_of_unknown_sample_rate_is_prewarmed_as_at_48_khz_wherever_it_sits() {
+    let input = load_samples("input_lstm.json");
+    let lstm = load_json("lstm_unsettled.nam");
+    let mut conditioned = load_json("condition_dsp_mono.nam");
+    conditioned["config"]["condition_dsp"] = lstm.clone();
+    let container = serde_json::json!({
+        "version": "0.7.0",
+        "architecture": "SlimmableContainer",
+        "config": { "submodels": [
+            { "max_value": 0.5, "model": lstm.clone() },
+            { "max_value": 1.0, "model": load_json("reference.nam") },
+        ]},
+        "weights": [],
+    });
+
+    for (what, file, submodel) in [
+        ("on its own", lstm, None),
+        ("as a condition_dsp", conditioned, None),
+        ("as a submodel", container, Some(0)),
+    ] {
+        let build_at = |rate: Option<f64>| {
+            let mut file = file.clone();
+            set_sample_rate(&mut file, rate);
+            let nam = NamModel::from_json_str(&file.to_string()).expect("parse");
+            let mut model = Model::from_nam(&nam).expect("build");
+            if let Some(index) = submodel {
+                select(&mut model, index);
+            }
+            model
+        };
+        let mut stated = build_at(Some(48_000.0));
+        let want_samples = stated.prewarm_samples();
+        assert!(want_samples >= 24_000, "{what}: {want_samples}");
+        let want = run(&mut stated, &input);
+
+        for unknown in [None, Some(-1.0)] {
+            let mut model = build_at(unknown);
+            assert_eq!(
+                model.prewarm_samples(),
+                want_samples,
+                "{what}, sample_rate {unknown:?}: prewarm length"
+            );
+            assert!(
+                run(&mut model, &input) == want,
+                "{what}, sample_rate {unknown:?}: output differs from the 48 kHz file's"
+            );
+        }
+    }
+}
+
 /// A WaveNet conditioned by an LSTM: the one case where the prewarm length is longer
 /// than the receptive field, because NAM Core gives the nested LSTM its half second.
 /// (The exact count is pinned against NAMCore in `prewarm_samples_match_namcore`.)
@@ -953,6 +1040,12 @@ fn lstm_prewarm_samples_track_the_files_sample_rate() {
     nam.sample_rate = None;
     let model = Model::from_nam(&nam).expect("build lstm");
     assert_eq!(model.expected_sample_rate(), 48_000.0);
+    assert_eq!(model.prewarm_samples(), 24_000);
+
+    // `-1` is NAM Core's value for a rate it does not know, so a file that states it
+    // states no rate: the same half second.
+    nam.sample_rate = Some(-1.0);
+    let model = Model::from_nam(&nam).expect("build lstm");
     assert_eq!(model.prewarm_samples(), 24_000);
 }
 

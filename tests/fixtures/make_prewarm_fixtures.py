@@ -61,7 +61,8 @@ of the input decides how much silence NAMCore pushed:
 
 A `sample_rate` of `-1` is NAMCore's own value for a rate it does not know, and it
 runs such a file exactly as it runs one with no key. `main` checks that too, on a
-temporary file, so no fixture is committed for it.
+temporary file, so no fixture is committed for it. nam-rs takes `-1` as no rate
+stated as well.
 
 The Linear models and the WaveNet conditioned by one come from
 `make_linear_fixtures.py`: run that first.

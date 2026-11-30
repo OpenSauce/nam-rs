@@ -32,6 +32,9 @@ Every LSTM listed here carries a `sample_rate`. That matters: without one NAMCor
 prewarms a single sample (its sample rate is unknown, `-1`), whereas nam-rs assumes the
 48 kHz default and prewarms half a second of it, so the two counts differ by design.
 
+The Linear models and the WaveNet conditioned by one come from
+`make_linear_fixtures.py`: run that first.
+
 Run from the repo root after building the oracle (tests/oracle/build.sh):
     python3 tests/fixtures/make_prewarm_fixtures.py
 """
@@ -59,10 +62,14 @@ MODELS = [
     "a2_head_dilation.nam",
     "a2_layer1x1_film_gated.nam",
     "a2_layer1x1_film_none.nam",
+    "condition_dsp_linear.nam",
     "condition_dsp_lstm.nam",
     "condition_dsp_mono.nam",
     "conv_head.nam",
     "leaky_wavenet.nam",
+    "linear_long.nam",
+    "linear_short.nam",
+    "linear_short_bias.nam",
     "lstm_unsettled.nam",
     "namcore_a2.nam",
     "post_stack_head.nam",

@@ -49,6 +49,48 @@ These files pin nam-rs to the reference NAM WaveNet forward pass.
 | `condition_dsp_lstm.nam`        | `condition_dsp_mono.nam` with its nested `condition_dsp` swapped for `reference_lstm.nam` (`make_prewarm_fixtures.py`): the one shape whose prewarm length (24010) exceeds its receptive field. |
 | `expected_condition_dsp_lstm_prewarmed.json` | NAMCore v0.6.0 prewarmed oracle output for `condition_dsp_lstm.nam` on `input_lstm.json`. |
 | `expected_conv_head_zero_init.json`, `expected_post_stack_head_zero_init.json`, `expected_lstm_unsettled_zero_init.json` | NAMCore v0.6.0 oracle output with prewarm **off** (`NAM_ORACLE_ZERO_INIT=1`) on existing inputs (`make_prewarm_fixtures.py`). Reference for the opt-out, `Model::from_nam_without_prewarm`, from the first sample. |
+| `linear_short.nam`, `linear_short_bias.nam`, `linear_long.nam` | Self-generated Linear models (`make_linear_fixtures.py`): impulse responses of 61 taps, 64 taps and a bias, and 6000 taps. |
+| `expected_linear_short.json`, `expected_linear_short_bias.json`, `expected_linear_long.json` | NAM Core v0.6.0 oracle output for each, on `input.json` (the two short ones) and `input_standard.json` (the long one). |
+| `condition_dsp_linear.nam`      | `condition_dsp_mono.nam` with its nested `condition_dsp` swapped for `linear_short_bias.nam` (`make_linear_fixtures.py`): a Linear nested in a WaveNet, whose prewarm length (10) is shorter than its receptive field. |
+| `expected_condition_dsp_linear.json` | NAM Core v0.6.0 oracle output for `condition_dsp_linear.nam` on `input.json`. |
+
+## Linear fixtures
+
+`make_linear_fixtures.py` emits the Linear models and oracles them with NAM Core:
+
+```bash
+bash tests/oracle/build.sh          # build the oracle; re-run when oracle.cpp or the submodule changes
+python3 tests/fixtures/make_linear_fixtures.py
+python3 tests/fixtures/make_prewarm_fixtures.py   # records their prewarm lengths
+```
+
+Each response is seeded noise (`random.Random`, a fixed seed per file) under an
+exponential decay, so the script reproduces the committed `.nam` files exactly.
+
+**The oracle is NAM Core, and the tap order is NAM Core's.** NAM Core reads a Linear's
+`weights` as the impulse response in causal order: `weights[0]` is applied to the
+current sample, so a unit impulse comes out as the weights in file order. Measured on
+the oracle with weights `[1, 2, 3, 4]`: impulse in, `[1, 2, 3, 4]` out. The torch
+`nam` package in the local `venv` (0.12.3) runs the same file the other way round
+(`[4, 3, 2, 1]`): its exporter wrote the `Conv1d` kernel as it stood, oldest tap
+first. Upstream fixed the exporter to NAM Core's order after 0.13.0
+(neural-amp-modeler #697), so these fixtures take their expected output from NAM Core
+and not from torch.
+
+**Which convolution NAM Core ran.** It convolves a response of up to 1024 taps
+directly and a longer one with a partitioned FFT (`select_implementation` in
+`NAM/linear.cpp`). `linear_long.nam` is the FFT case, and at 6000 taps it runs every
+partition size from 128 samples to 2048. nam-rs convolves all three
+directly. Forcing NAM Core to
+its direct convolution with the config's `implementation` key moves its own output on
+`linear_long.nam` by up to `2.4e-7` (error-to-signal ratio `6.7e-14`), which is the
+size of the difference between the two methods.
+
+Every Linear file carries a `sample_rate`: NAM Core resamples a response when it is
+reset at another rate than the file's, and refuses a reset at an unknown one, so the
+oracle needs the rate to run at. The harness resets a model at the rate its file gives,
+which is unknown (-1) for a file that gives none, and the reset throws. NAM Core itself
+loads such a file, as nam-rs does.
 
 ## LSTM fixtures
 
@@ -146,8 +188,9 @@ its sources and say to rebuild (see `tests/oracle/README.md`).
 
 The oracle-derived files are the ones written by `make_a2_synthetic_fixtures.py`,
 `make_conv_head_fixture.py`, `make_condition_dsp.py`, `make_condition_dsp_multi.py`,
-`make_post_stack_head.py`, `make_namcore_a2_fixture.py`, `make_prewarm_fixtures.py` and
-`make_slimmable_wavenet_fixture.py`. Re-running all eight regenerates every one of them
+`make_post_stack_head.py`, `make_namcore_a2_fixture.py`, `make_linear_fixtures.py`,
+`make_prewarm_fixtures.py` and `make_slimmable_wavenet_fixture.py`. Re-running all nine
+(the Linear one before the prewarm one, which reads its files) regenerates every one of them
 and should leave the `.nam`, `input_*.json` and `prewarm_samples.json` files unchanged.
 The `expected_output*.json` and `expected_slim_*.json` files come from torch
 (`gen_fixtures.py`, `make_slim_fixtures.py`) and are not touched by the oracle.

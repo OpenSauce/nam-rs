@@ -70,7 +70,9 @@ const PREWARM_CHUNK: usize = 512;
 /// from its receptive field. So the ceiling holds for the whole chain, not for each
 /// model in it. The two lengths differ only when an LSTM is nested: it has no
 /// receptive field but prewarms for half a second, so a WaveNet over an LSTM is
-/// refused at a receptive field that much below `2^20`.
+/// refused at a receptive field that much below `2^20`. (Or when a Linear is: its
+/// taps count toward the receptive field and it prewarms for nothing. The receptive
+/// field is held to the ceiling too, so that is the length that decides there.)
 const MAX_RECEPTIVE_FIELD: usize = 1 << 20;
 
 /// The most convolution history one load may allocate, in `f32`s, counted over every
@@ -188,7 +190,9 @@ impl WaveNet {
     fn build(model: &NamModel, allow_multi_output: bool) -> Result<Self, Error> {
         let cfg = match &model.config {
             crate::model::ModelConfig::WaveNet(cfg) => cfg,
-            crate::model::ModelConfig::Lstm(_) | crate::model::ModelConfig::Slimmable(_) => {
+            crate::model::ModelConfig::Lstm(_)
+            | crate::model::ModelConfig::Linear(_)
+            | crate::model::ModelConfig::Slimmable(_) => {
                 return Err(Error::UnsupportedArchitecture(model.architecture.clone()))
             }
         };
@@ -377,8 +381,8 @@ impl WaveNet {
     /// This is NAM Core's prewarm length for a WaveNet: the sum of the layer-array
     /// and post-stack-head receptive fields, seeded with `1`, or with the nested
     /// `condition_dsp`'s own prewarm length when the model has one. It equals
-    /// [`WaveNet::receptive_field`] unless a `condition_dsp` needs longer than its
-    /// receptive field to settle (an LSTM does).
+    /// [`WaveNet::receptive_field`] unless a `condition_dsp` settles in more or fewer
+    /// samples than its own receptive field: an LSTM needs longer, a Linear none.
     pub fn prewarm_samples(&self) -> usize {
         self.prewarm_samples
     }
@@ -933,13 +937,15 @@ fn receptive_field(cfg: &WaveNetConfig, base: usize) -> Result<usize, Error> {
 /// How many `f32`s of convolution history building `model` allocates: for each conv
 /// that keeps history, its input channels times the storage [`history_geometry`]
 /// gives each of them, summed over the model, its nested `condition_dsp` and, for a
-/// container, every submodel (all of them are built). An LSTM keeps none.
+/// container, every submodel (all of them are built). An LSTM keeps none. A Linear's
+/// is not counted: each tap of it is a weight in the file, so unlike a dilation it
+/// cannot ask for more than the file itself holds.
 ///
 /// Config arithmetic only: nothing is built. [`Error::ConfigTooLarge`] on overflow.
 fn history_floats(model: &NamModel) -> Result<usize, Error> {
     let add = |a: usize, b: usize| a.checked_add(b).ok_or(Error::ConfigTooLarge);
     match &model.config {
-        ModelConfig::Lstm(_) => Ok(0),
+        ModelConfig::Lstm(_) | ModelConfig::Linear(_) => Ok(0),
         ModelConfig::Slimmable(cfg) => cfg
             .submodels
             .iter()

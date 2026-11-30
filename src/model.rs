@@ -2,7 +2,7 @@
 //!
 //! A `.nam` file is a JSON object. The fields here mirror NAM's
 //! `export_config()` / `export_weights()` output (see crate-level attribution).
-//! WaveNet, LSTM, and SlimmableContainer architectures are parsed here (see
+//! WaveNet, LSTM, Linear, and SlimmableContainer architectures are parsed here (see
 //! [`ModelConfig`]);
 //! the runtime forward passes live in their own modules.
 
@@ -130,6 +130,35 @@ pub struct LstmConfig {
     pub num_layers: usize,
 }
 
+/// Linear configuration (NAM `_export_config`): an impulse response.
+///
+/// The file's `weights` are the response itself: `receptive_field` taps, starting
+/// with the one applied to the current sample, then one bias when `bias` is set.
+/// [`crate::Linear`] has the details.
+#[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
+pub struct LinearConfig {
+    /// Length of the impulse response in taps: how many input samples, the current
+    /// one included, each output sample is computed from.
+    pub receptive_field: usize,
+    /// Whether one bias, added to every output sample, follows the taps in the
+    /// file's `weights`.
+    pub bias: bool,
+    /// Input channels. `1` when the file omits it, as in NAM Core. Only `1` runs:
+    /// [`crate::Linear::new`] refuses anything else.
+    #[serde(default = "one_channel")]
+    pub in_channels: usize,
+    /// Output channels. `1` when the file omits it, as in NAM Core. Only `1` runs:
+    /// [`crate::Linear::new`] refuses anything else.
+    #[serde(default = "one_channel")]
+    pub out_channels: usize,
+}
+
+/// The channel count a Linear config has when the file does not give one.
+fn one_channel() -> usize {
+    1
+}
+
 /// One entry in a [`SlimmableConfig`]: a complete standalone submodel plus the
 /// width-dial threshold at which it becomes active.
 ///
@@ -168,6 +197,8 @@ pub enum ModelConfig {
     WaveNet(WaveNetConfig),
     /// LSTM: stacked recurrent layers plus a linear head.
     Lstm(LstmConfig),
+    /// Linear: an impulse response. Runnable via [`crate::Linear`].
+    Linear(LinearConfig),
     /// SlimmableContainer: a width-selectable set of standalone submodels.
     Slimmable(SlimmableConfig),
 }
@@ -282,6 +313,9 @@ impl<'de> Deserialize<'de> for NamModel {
             }
             "LSTM" => {
                 ModelConfig::Lstm(serde_json::from_value(raw.config).map_err(de::Error::custom)?)
+            }
+            "Linear" => {
+                ModelConfig::Linear(serde_json::from_value(raw.config).map_err(de::Error::custom)?)
             }
             "SlimmableContainer" => ModelConfig::Slimmable(
                 serde_json::from_value(raw.config).map_err(de::Error::custom)?,
@@ -619,7 +653,10 @@ impl NamModel {
         }
         // Name an unknown architecture before the typed parse gets to it, likewise.
         if let Some(architecture) = value.get("architecture").and_then(|value| value.as_str()) {
-            if !matches!(architecture, "WaveNet" | "LSTM" | "SlimmableContainer") {
+            if !matches!(
+                architecture,
+                "WaveNet" | "LSTM" | "Linear" | "SlimmableContainer"
+            ) {
                 return Err(Error::UnsupportedArchitecture(architecture.to_owned()));
             }
         }

@@ -2,6 +2,7 @@
 //! architecture so consumers run any supported model without branching.
 
 use crate::error::Error;
+use crate::linear::Linear;
 use crate::lstm::Lstm;
 use crate::model::{ModelConfig, NamModel, SlimmableConfig};
 use crate::wavenet::WaveNet;
@@ -21,6 +22,8 @@ pub enum Model {
     WaveNet(Box<WaveNet>),
     /// An LSTM model.
     Lstm(Lstm),
+    /// A Linear model: an impulse response.
+    Linear(Linear),
     /// A width-selectable container of submodels.
     Slimmable(Slimmable),
 }
@@ -233,6 +236,8 @@ impl Model {
     /// WaveNet, and up to about half a second for an LSTM whose stored initial state
     /// is not already settled. Reach for it when you need output identical to 0.4.1,
     /// or when you are comparing against a reference that starts from zero history.
+    /// (A Linear has nothing to prewarm, so for one this is the same model as
+    /// `from_nam`.)
     ///
     /// Its counterpart for resetting is [`Model::reset_without_prewarm`]. The settled
     /// state is still worked out here, so [`Model::reset`] and [`Model::prewarm`]
@@ -251,6 +256,7 @@ impl Model {
         match &model.config {
             ModelConfig::WaveNet(_) => Ok(Model::WaveNet(Box::new(WaveNet::new(model)?))),
             ModelConfig::Lstm(_) => Ok(Model::Lstm(Lstm::new(model)?)),
+            ModelConfig::Linear(_) => Ok(Model::Linear(Linear::new(model)?)),
             ModelConfig::Slimmable(cfg) => {
                 if cfg.submodels.is_empty() {
                     return Err(Error::UnsupportedFeature("empty SlimmableContainer".into()));
@@ -288,7 +294,7 @@ impl Model {
     fn settle(&mut self) {
         match self {
             Model::Slimmable(s) => s.submodels.iter_mut().for_each(Model::settle),
-            Model::WaveNet(_) | Model::Lstm(_) => {
+            Model::WaveNet(_) | Model::Lstm(_) | Model::Linear(_) => {
                 self.prewarm();
                 self.capture_settled();
                 self.restore_settled();
@@ -301,6 +307,8 @@ impl Model {
         match self {
             Model::WaveNet(w) => w.capture_settled(),
             Model::Lstm(l) => l.capture_settled(),
+            // A Linear's settled state is its zero-filled one: nothing to keep.
+            Model::Linear(_) => {}
             Model::Slimmable(s) => s.submodels.iter_mut().for_each(Model::capture_settled),
         }
     }
@@ -310,13 +318,15 @@ impl Model {
         match self {
             Model::WaveNet(w) => w.restore_settled(),
             Model::Lstm(l) => l.restore_settled(),
+            Model::Linear(l) => l.reset(),
             Model::Slimmable(s) => s.submodels.iter_mut().for_each(Model::restore_settled),
         }
     }
 
     /// Build a model for use as a nested `condition_dsp`, where a WaveNet may emit
     /// more than one output channel (its N rows feed the parent arrays' conditioning).
-    /// Only WaveNet has a multi-channel output path; LSTM/Slimmable are always mono.
+    /// Only WaveNet has a multi-channel output path; the other architectures are
+    /// always mono.
     ///
     /// The nested model is built raw, never prewarmed on its own: it is settled, and
     /// its settled state captured, as part of the WaveNet that owns it.
@@ -334,6 +344,7 @@ impl Model {
         match self {
             Model::WaveNet(w) => w.process_buffer(io),
             Model::Lstm(l) => l.process_buffer(io),
+            Model::Linear(l) => l.process_buffer(io),
             Model::Slimmable(s) => s.submodels[s.active].process_buffer(io),
         }
     }
@@ -343,6 +354,7 @@ impl Model {
         match self {
             Model::WaveNet(w) => w.process_sample(x),
             Model::Lstm(l) => l.process_sample(x),
+            Model::Linear(l) => l.process_sample(x),
             Model::Slimmable(s) => s.submodels[s.active].process_sample(x),
         }
     }
@@ -383,6 +395,7 @@ impl Model {
         match self {
             Model::WaveNet(w) => w.reset(),
             Model::Lstm(l) => l.reset(),
+            Model::Linear(l) => l.reset(),
             Model::Slimmable(s) => s
                 .submodels
                 .iter_mut()
@@ -418,6 +431,8 @@ impl Model {
         match self {
             Model::WaveNet(w) => w.prewarm(),
             Model::Lstm(l) => l.prewarm(),
+            // Silence leaves a Linear's history as it is: there is nothing to push.
+            Model::Linear(_) => {}
             Model::Slimmable(s) => s.submodels.iter_mut().for_each(Model::prewarm),
         }
     }
@@ -426,11 +441,14 @@ impl Model {
     /// [`Model::from_nam`] runs once at construction and what
     /// [`prewarm`](Self::prewarm) pushes. Follows NAM Core's `GetPrewarmSamples()`:
     ///
-    /// - **WaveNet:** its [`receptive_field`](Self::receptive_field). (Longer when a
-    ///   nested `condition_dsp` needs more than its own receptive field to settle.)
+    /// - **WaveNet:** its [`receptive_field`](Self::receptive_field). (Not when a
+    ///   nested `condition_dsp` settles in more or fewer samples than its own
+    ///   receptive field: longer over an LSTM, shorter over a Linear.)
     /// - **LSTM:** half a second at [`expected_sample_rate`](Self::expected_sample_rate),
     ///   so `24000` at 48 kHz. A file with no `sample_rate` counts as 48 kHz, where NAM
     ///   Core, not knowing the rate, settles for a single buffer.
+    /// - **Linear:** `0`. Silence leaves its zero-filled history as it is, so it is
+    ///   settled from the start.
     /// - **[`Slimmable`]:** the active submodel's length. `prewarm` itself settles
     ///   every submodel, each with its own length.
     ///
@@ -441,6 +459,7 @@ impl Model {
         match self {
             Model::WaveNet(w) => w.prewarm_samples(),
             Model::Lstm(l) => l.prewarm_samples(),
+            Model::Linear(l) => l.prewarm_samples(),
             Model::Slimmable(s) => s.submodels[s.active].prewarm_samples(),
         }
     }
@@ -459,6 +478,7 @@ impl Model {
         match self {
             Model::WaveNet(w) => w.expected_sample_rate,
             Model::Lstm(l) => l.expected_sample_rate,
+            Model::Linear(l) => l.expected_sample_rate,
             Model::Slimmable(s) => s.expected_sample_rate,
         }
     }
@@ -469,6 +489,7 @@ impl Model {
         match self {
             Model::WaveNet(w) => w.loudness,
             Model::Lstm(l) => l.loudness,
+            Model::Linear(l) => l.loudness,
             Model::Slimmable(s) => s.loudness,
         }
     }
@@ -478,6 +499,7 @@ impl Model {
         match self {
             Model::WaveNet(w) => w.input_level_dbu,
             Model::Lstm(l) => l.input_level_dbu,
+            Model::Linear(l) => l.input_level_dbu,
             Model::Slimmable(s) => s.input_level_dbu,
         }
     }
@@ -487,6 +509,7 @@ impl Model {
         match self {
             Model::WaveNet(w) => w.output_level_dbu,
             Model::Lstm(l) => l.output_level_dbu,
+            Model::Linear(l) => l.output_level_dbu,
             Model::Slimmable(s) => s.output_level_dbu,
         }
     }
@@ -505,21 +528,26 @@ impl Model {
     /// An LSTM has no receptive field, so this is `0`. That does **not** mean an LSTM
     /// needs no settling: its recurrent state has to settle too, and the length of
     /// that is [`prewarm_samples`](Self::prewarm_samples), not this.
+    ///
+    /// For a Linear this is the length of its impulse response in taps. It is the
+    /// opposite case: a receptive field, and nothing to settle, because its
+    /// zero-filled history is already the settled state.
     pub fn receptive_field(&self) -> usize {
         match self {
             Model::WaveNet(w) => w.receptive_field(),
             Model::Lstm(_) => 0,
+            Model::Linear(l) => l.receptive_field(),
             Model::Slimmable(s) => s.submodels[s.active].receptive_field(),
         }
     }
 
     /// Number of output channels this model emits, matching NAM Core. WaveNet defers to
-    /// its post-stack head / last layer-array; LSTM is always mono. Used when this model
+    /// its post-stack head / last layer-array; LSTM and Linear are always mono. Used when this model
     /// is a nested `condition_dsp` whose rows become the parent's N-wide conditioning.
     pub(crate) fn num_output_channels(&self) -> usize {
         match self {
             Model::WaveNet(w) => w.num_output_channels(),
-            Model::Lstm(_) => 1,
+            Model::Lstm(_) | Model::Linear(_) => 1,
             Model::Slimmable(s) => s.submodels[s.active].num_output_channels(),
         }
     }
@@ -535,13 +563,18 @@ impl Model {
                 out[..n].copy_from_slice(&input[..n]);
                 l.process_buffer(&mut out[..n]);
             }
+            Model::Linear(l) => {
+                // So is a Linear here: only the one-in, one-out shape is built.
+                out[..n].copy_from_slice(&input[..n]);
+                l.process_buffer(&mut out[..n]);
+            }
             Model::Slimmable(s) => s.submodels[s.active].process_block_multi(input, out, n),
         }
     }
 
     /// The width-selectable container, if this model is one. Use it to drive the
-    /// slim dial ([`Slimmable::select`] / [`Slimmable::set_slim_size`]); plain
-    /// WaveNet/LSTM models return `None`.
+    /// slim dial ([`Slimmable::select`] / [`Slimmable::set_slim_size`]); every other
+    /// model returns `None`.
     pub fn as_slimmable(&self) -> Option<&Slimmable> {
         match self {
             Model::Slimmable(s) => Some(s),
@@ -567,6 +600,7 @@ const _: () = {
     let _ = assert_send_sync::<Model>;
     let _ = assert_send_sync::<WaveNet>;
     let _ = assert_send_sync::<Lstm>;
+    let _ = assert_send_sync::<Linear>;
     let _ = assert_send_sync::<Slimmable>;
 };
 
@@ -674,6 +708,46 @@ mod tests {
         assert_eq!(wn.receptive_field(), 1);
         let lstm = Model::from_nam(&NamModel::from_json_str(TINY_LSTM).unwrap()).unwrap();
         assert_eq!(lstm.receptive_field(), 0);
+    }
+
+    // Four taps and a bias, at 44.1 kHz, with calibration metadata.
+    const TINY_LINEAR: &str = r#"{
+        "version": "0.5.4", "architecture": "Linear",
+        "sample_rate": 44100,
+        "metadata": {"loudness": -20.02, "input_level_dbu": 18.3, "output_level_dbu": 12.3},
+        "config": { "receptive_field": 4, "bias": true },
+        "weights": [1.0, 2.0, 3.0, 4.0, 0.5]
+    }"#;
+
+    #[test]
+    fn from_nam_builds_linear() {
+        let nam = NamModel::from_json_str(TINY_LINEAR).unwrap();
+        let mut model = Model::from_nam(&nam).unwrap();
+        assert!(matches!(model, Model::Linear(_)));
+        assert!(model.as_slimmable().is_none());
+
+        // The receptive field is the length of the response, and there is nothing to
+        // prewarm.
+        assert_eq!(model.receptive_field(), 4);
+        assert_eq!(model.prewarm_samples(), 0);
+        assert_eq!(model.expected_sample_rate(), 44_100.0);
+        assert_eq!(model.loudness(), Some(-20.02));
+        assert_eq!(model.input_level_dbu(), Some(18.3));
+        assert_eq!(model.output_level_dbu(), Some(12.3));
+
+        // A unit impulse comes out as the taps in file order, on top of the bias.
+        let mut buf = [1.0_f32, 0.0, 0.0, 0.0, 0.0];
+        model.process_buffer(&mut buf);
+        assert_eq!(buf, [1.5, 2.5, 3.5, 4.5, 0.5]);
+
+        // Both resets clear the history, and the per-sample path agrees.
+        model.process_buffer(&mut [0.3, -0.7]);
+        model.reset();
+        assert_eq!(model.process_sample(1.0), 1.5);
+        assert_eq!(model.process_sample(0.0), 2.5);
+        model.reset_without_prewarm();
+        model.prewarm();
+        assert_eq!(model.process_sample(1.0), 1.5);
     }
 
     #[test]

@@ -76,7 +76,9 @@ pub enum Error {
     ///   one case where it is longer is an LSTM among the nested models: an LSTM has
     ///   no receptive field but prewarms for half a second (24,000 samples at
     ///   48 kHz), and that counts too. Such a model is refused at a receptive field
-    ///   that much below `2^20`. Loading keeps a receptive field of history per
+    ///   that much below `2^20`. A nested Linear is the opposite, taps that count as
+    ///   receptive field and take no prewarming, and there the receptive field is
+    ///   what is held to `2^20`. Loading keeps a receptive field of history per
     ///   channel and runs the model over the prewarm length.
     /// - The convolution history of all the file's WaveNets together, every
     ///   submodel and nested `condition_dsp` included, is more than `2^26` values

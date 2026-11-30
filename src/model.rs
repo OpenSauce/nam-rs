@@ -390,26 +390,109 @@ impl NamModel {
     /// Read and parse a `.nam` model from a file on disk.
     ///
     /// Convenience over [`std::fs::read_to_string`] + [`Self::from_json_str`].
-    /// Returns [`Error::Io`] if the file can't be read, or [`Error::Json`] if its
-    /// contents aren't valid `.nam` JSON. An unknown architecture returns
-    /// [`Error::UnsupportedArchitecture`].
+    /// Returns [`Error::Io`] if the file can't be read as UTF-8 text, or
+    /// [`Error::Json`] if its contents aren't valid `.nam` JSON. An unknown
+    /// architecture returns [`Error::UnsupportedArchitecture`].
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, Error> {
-        Self::from_json_str(&std::fs::read_to_string(path)?)
+        Self::parse(std::fs::read_to_string(path)?.as_bytes())
     }
 
     /// Parse a `.nam` model from a JSON string already in memory.
     ///
-    /// Returns [`Error::UnsupportedArchitecture`] when the file declares an
-    /// architecture this crate does not support.
+    /// Returns [`Error::Json`] if the text isn't valid `.nam` JSON, or
+    /// [`Error::UnsupportedArchitecture`] when the file declares an architecture
+    /// this crate does not support. If you hold bytes rather than a `&str`, use
+    /// [`Self::from_slice`] instead of converting them.
     pub fn from_json_str(json: &str) -> Result<Self, Error> {
-        let value: serde_json::Value = serde_json::from_str(json)?;
+        Self::parse(json.as_bytes())
+    }
+
+    /// Parse a `.nam` model from raw bytes already in memory — a download, an
+    /// archive entry, an [`include_bytes!`] blob.
+    ///
+    /// A `.nam` file is UTF-8 JSON, and the bytes are parsed as they stand: no
+    /// intermediate `String` is built, so there is no need to go through
+    /// [`String::from_utf8`] to reach [`Self::from_json_str`].
+    ///
+    /// Fails exactly as [`Self::from_json_str`] does on the same document:
+    /// [`Error::Json`] if the bytes aren't valid `.nam` JSON, or
+    /// [`Error::UnsupportedArchitecture`] when the file declares an architecture
+    /// this crate does not support. Bytes that are not valid UTF-8 are not valid
+    /// JSON, and are reported as [`Error::Json`] too.
+    ///
+    /// ```
+    /// use nam_rs::NamModel;
+    ///
+    /// let bytes: &[u8] = br#"{
+    ///     "version": "0.5.4", "architecture": "LSTM",
+    ///     "config": { "input_size": 1, "hidden_size": 8, "num_layers": 1 },
+    ///     "weights": [0.0]
+    /// }"#;
+    ///
+    /// let file = NamModel::from_slice(bytes)?;
+    /// assert_eq!(file.architecture, "LSTM");
+    /// # Ok::<(), nam_rs::Error>(())
+    /// ```
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, Error> {
+        Self::parse(bytes)
+    }
+
+    /// Read and parse a `.nam` model from any [`std::io::Read`] source.
+    ///
+    /// This is a convenience, not a fast path. It reads `reader` to its end into
+    /// a temporary buffer that starts empty and grows as it fills, then parses
+    /// that buffer as [`Self::from_slice`] does. Reading into a `Vec<u8>` yourself
+    /// and calling [`Self::from_slice`] is never slower, and is faster whenever
+    /// you already hold the bytes (it skips the copy) or know the length up front
+    /// (it skips the regrowth) — so don't wrap bytes in a [`std::io::Cursor`] to
+    /// call this.
+    ///
+    /// The whole input must be one `.nam` document, and the call blocks until the
+    /// reader reports end-of-input. The buffer is unbounded: cap an untrusted
+    /// source with [`std::io::Read::take`]. A `&mut R` is itself a reader, so pass
+    /// one to keep ownership of yours.
+    ///
+    /// Returns [`Error::Io`] if the reader fails, carrying its error unchanged.
+    /// Otherwise fails exactly as [`Self::from_slice`] does on the bytes read:
+    /// [`Error::Json`] if they aren't valid `.nam` JSON (including bytes that are
+    /// not UTF-8), or [`Error::UnsupportedArchitecture`] for an architecture this
+    /// crate does not support.
+    ///
+    /// ```no_run
+    /// use nam_rs::NamModel;
+    ///
+    /// // e.g. `my-tool < model.nam`
+    /// let file = NamModel::from_reader(std::io::stdin().lock())?;
+    /// # Ok::<(), nam_rs::Error>(())
+    /// ```
+    pub fn from_reader<R: std::io::Read>(mut reader: R) -> Result<Self, Error> {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        Self::parse(&bytes)
+    }
+
+    /// Turns one `.nam` document into a [`NamModel`]. Every public loader ends
+    /// here and none calls `serde_json` itself, so they cannot drift apart in what
+    /// they accept or how they fail.
+    ///
+    /// Bytes are the common denominator: a byte caller needs no `String` and a
+    /// `&str` caller converts for free.
+    ///
+    /// Input that is not UTF-8 is [`Error::Json`], and it is the `Value` pass below
+    /// that guarantees it: that pass reads every string in the document. The typed
+    /// parse alone would not, because `serde_json` skips the string values of fields
+    /// it ignores without validating them.
+    fn parse(json: &[u8]) -> Result<Self, Error> {
+        // Name an unknown architecture before the typed parse gets to it: from
+        // there it could only surface as an opaque `Error::Json`.
+        let value: serde_json::Value = serde_json::from_slice(json)?;
         if let Some(architecture) = value.get("architecture").and_then(|value| value.as_str()) {
             if !matches!(architecture, "WaveNet" | "LSTM" | "SlimmableContainer") {
                 return Err(Error::UnsupportedArchitecture(architecture.to_owned()));
             }
         }
 
-        Ok(serde_json::from_str(json)?)
+        Ok(serde_json::from_slice(json)?)
     }
 
     /// The sample rate, in Hz, the model expects its input to be at — falling back

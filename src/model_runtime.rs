@@ -27,14 +27,30 @@ pub enum Model {
 
 /// A width-selectable set of pre-built submodels (NAM Core `SlimmableContainer`).
 ///
-/// All submodels are built up front, so switching the active one is a single index
-/// write — real-time-safe, no allocation, no rebuild. Each submodel keeps its own
-/// streaming state, so switching mid-stream leaves a short warmup transient on the
-/// newly-selected submodel (NAM Core behaves the same; it does not cross-feed the
-/// inactive submodels). The container itself holds no weights and does no DSP.
+/// All submodels are built up front, so switching the active one is real-time-safe,
+/// with no allocation and no rebuild: a single index write, plus a copy of the
+/// incoming submodel's settled state when the switch resets it. The container itself
+/// holds no weights and does no DSP.
+///
+/// Each submodel keeps its own streaming state, and only the active one is fed
+/// audio; as in NAM Core, the inactive submodels are not cross-fed. What happens to
+/// that state on a switch is where the two ways of switching differ:
+///
+/// - [`select`](Self::select) and [`set_slim_size`](Self::set_slim_size) leave it
+///   alone. A submodel that is switched back to resumes from wherever it was left,
+///   possibly minutes earlier, so its first samples are a short transient that
+///   depends on that old state.
+/// - [`select_and_reset`](Self::select_and_reset) and
+///   [`set_slim_size_and_reset`](Self::set_slim_size_and_reset) reset the incoming
+///   submodel first, so it starts from the settled state every time. **This is what
+///   NAM Core does**: its `SetSlimmableSize` resets the submodel it is about to
+///   activate. The switch is still a start from silence, but it is the same start
+///   on every switch. (`select_and_reset` lists the two cases where the reset
+///   itself is not NAM Core's to the letter.)
 ///
 /// [`Model::from_nam`] and [`Model::reset`] settle every submodel, not only the
-/// active one, so the first switch to each one lands on an already settled submodel.
+/// active one, so the first switch to each one lands on an already settled submodel
+/// whichever way is used.
 #[derive(Debug)]
 pub struct Slimmable {
     submodels: Vec<Model>,
@@ -62,21 +78,131 @@ impl Slimmable {
         self.active
     }
 
+    /// The width-dial values at which the active submodel changes: every submodel's
+    /// `max_value` except the last, in submodel order. Mirrors NAM Core's
+    /// `GetSlimmableSizeBreakpoints()`.
+    ///
+    /// There is one fewer breakpoint than there are submodels ([`len`](Self::len)),
+    /// so a single-submodel container has none. The last threshold is left out, as
+    /// in NAM Core, because the last submodel takes every value the others do not:
+    /// its own `max_value` is not a boundary the dial can cross.
+    ///
+    /// The values are the file's own, unmodified. A well-formed file lists its
+    /// submodels in ascending `max_value` order, so the breakpoints ascend too.
+    /// Breakpoint `i` is then the smallest value for which
+    /// [`set_slim_size`](Self::set_slim_size) activates submodel `i + 1`, and
+    /// anything below it activates an earlier submodel: a host can use them to snap
+    /// a width control to the submodel boundaries, or to label its steps.
+    ///
+    /// This crate does not enforce that ordering at load (NAM Core refuses such a
+    /// file). On a file that breaks it the breakpoints are out of order too, and a
+    /// submodel can be unreachable by dial value.
+    ///
+    /// Borrows the stored thresholds: no allocation, real-time-safe.
+    pub fn size_breakpoints(&self) -> &[f32] {
+        // A built container always has at least one submodel, so this cannot underflow.
+        &self.max_values[..self.max_values.len() - 1]
+    }
+
     /// Select a submodel by index, clamping out-of-range to the last (full) submodel
     /// — mirroring NAM Core's "else last" leniency. Real-time-safe.
+    ///
+    /// The submodel's state is left as it is, so one that has been active before
+    /// resumes from where it stopped. To start it from the settled state instead, as
+    /// NAM Core does on a switch, use [`select_and_reset`](Self::select_and_reset).
     pub fn select(&mut self, index: usize) {
         self.active = index.min(self.submodels.len() - 1);
     }
 
+    /// Select a submodel by index like [`select`](Self::select), but reset it before
+    /// it becomes active, so it starts from the settled state instead of resuming
+    /// from wherever it was last left. Out-of-range clamps to the last (full)
+    /// submodel, as in `select`.
+    ///
+    /// This is the opt-in for NAM Core's switching behaviour: its
+    /// `ContainerModel::SetSlimmableSize` resets the incoming submodel before
+    /// publishing the new active index. Reach for it when a host wants a switch to
+    /// sound the same every time rather than depend on what the submodel was fed the
+    /// last time it was active.
+    ///
+    /// Which submodel is reset, and when, is as in NAM Core:
+    ///
+    /// - **Only the incoming submodel is reset.** The one being switched away from,
+    ///   and every other, keeps its state.
+    /// - **Nothing happens if the submodel is already active** (after clamping). The
+    ///   audio in flight is not interrupted. ([`Model::reset`] does reset the active
+    ///   submodel, along with every other one in the container.)
+    ///
+    /// The reset itself is what [`Model::reset`] does, applied to that one submodel:
+    /// it returns to the prewarmed state, settled against silence, that
+    /// [`Model::from_nam`] built it in. That differs from NAM Core in two cases:
+    ///
+    /// - **An LSTM submodel.** NAM Core's reset does not clear an LSTM's hidden and
+    ///   cell state: it runs the prewarm's half second of silence through whatever
+    ///   state the submodel was left in. Here the submodel returns to the same
+    ///   settled state every time. The two agree as far as that half second makes
+    ///   the LSTM forget its old state.
+    /// - **A container built with [`Model::from_nam_without_prewarm`].** The incoming
+    ///   submodel still returns to the settled state, where NAM Core with prewarm
+    ///   switched off does not prewarm on a switch. There is no variant of this
+    ///   method that resets to the zero-filled state. Such a container therefore
+    ///   ends up mixed: the submodels that have been switched to this way are
+    ///   settled, and the others, including the one that was active from the start,
+    ///   are still zero-filled. [`Model::reset`] settles all of them, and
+    ///   [`Model::reset_without_prewarm`] zero-fills all of them.
+    ///
+    /// Real-time-safe: no allocation, no locks, no system calls. The reset copies
+    /// back the settled state captured at load and does not run the model, so it is
+    /// not a forward pass over [`Model::prewarm_samples`] samples. It is more than
+    /// the single index write `select` is, though: its cost is a copy the size of the
+    /// incoming submodel's state.
+    pub fn select_and_reset(&mut self, index: usize) {
+        let index = index.min(self.submodels.len() - 1);
+        if index == self.active {
+            return;
+        }
+        // Reset first, publish second: the submodel is clean before it can be run.
+        self.submodels[index].reset();
+        self.active = index;
+    }
+
     /// Set the width dial: activate the first submodel whose `max_value` exceeds
-    /// `value`, else the last (full) submodel. Matches NAM Core `SetSlimmableSize`.
-    /// Real-time-safe.
+    /// `value`, else the last (full) submodel. Real-time-safe.
+    ///
+    /// This picks the same submodel as NAM Core's `SetSlimmableSize`, but unlike NAM
+    /// Core it does not reset the submodel it switches to: one that has been active
+    /// before resumes from where it stopped. See [`select`](Self::select). For NAM
+    /// Core's behaviour, use [`set_slim_size_and_reset`](Self::set_slim_size_and_reset).
     pub fn set_slim_size(&mut self, value: f32) {
-        self.active = self
-            .max_values
+        self.active = self.index_for_slim_size(value);
+    }
+
+    /// Set the width dial like [`set_slim_size`](Self::set_slim_size), but reset the
+    /// submodel it switches to before that submodel becomes active. This is the
+    /// counterpart of NAM Core's `ContainerModel::SetSlimmableSize`: the same choice
+    /// of submodel, reset before it takes over.
+    ///
+    /// It is [`select_and_reset`](Self::select_and_reset) with the submodel chosen
+    /// by dial value instead of by index, and behaves the same way: only the
+    /// incoming submodel is reset, to the settled state [`Model::reset`] gives. A
+    /// `value` that maps to the submodel already active changes nothing, so moving
+    /// the dial between two [breakpoints](Self::size_breakpoints) does not disturb
+    /// the audio in flight; only crossing one resets anything.
+    ///
+    /// Real-time-safe on the same terms as `select_and_reset`: no allocation, no
+    /// locks, no system calls, and no forward pass, at the cost of a copy the size of
+    /// the incoming submodel's state when the submodel changes.
+    pub fn set_slim_size_and_reset(&mut self, value: f32) {
+        self.select_and_reset(self.index_for_slim_size(value));
+    }
+
+    /// The submodel a dial `value` maps to: the first whose `max_value` exceeds it,
+    /// else the last. NAM Core's `_get_index_for_slimmable_size`.
+    fn index_for_slim_size(&self, value: f32) -> usize {
+        self.max_values
             .iter()
             .position(|&m| m > value)
-            .unwrap_or(self.submodels.len() - 1);
+            .unwrap_or(self.submodels.len() - 1)
     }
 }
 
@@ -773,6 +899,43 @@ mod tests {
     }
 
     #[test]
+    fn size_breakpoints_are_every_threshold_but_the_last() {
+        // The fixture's max_values are [0.33, 0.66, 1.0]. NAM Core's
+        // `GetSlimmableSizeBreakpoints()` drops the final one (its loop is
+        // `i + 1 < size()`): the last submodel is the catch-all, so its threshold is
+        // not a boundary a dial can cross.
+        let model = container();
+        let s = model.as_slimmable().unwrap();
+        assert_eq!(s.size_breakpoints(), &[0.33, 0.66]);
+        assert_eq!(s.size_breakpoints().len(), s.len() - 1);
+    }
+
+    #[test]
+    fn size_breakpoints_are_empty_for_a_single_submodel() {
+        let m = NamModel::from_json_str(TINY_SLIMMABLE_WITH_OWN_METADATA).unwrap();
+        let model = Model::from_nam(&m).unwrap();
+        let s = model.as_slimmable().unwrap();
+        assert_eq!(s.len(), 1);
+        assert!(s.size_breakpoints().is_empty());
+    }
+
+    #[test]
+    fn size_breakpoints_are_where_set_slim_size_changes_submodel() {
+        // The point of the accessor: a host snaps its dial to these values. Each one
+        // is the first value that selects the next submodel up (`max_value > value`
+        // is strict), and anything below it still selects the one before.
+        let mut model = container();
+        let breakpoints = model.as_slimmable().unwrap().size_breakpoints().to_vec();
+        let s = model.as_slimmable_mut().unwrap();
+        for (i, &b) in breakpoints.iter().enumerate() {
+            s.set_slim_size(b);
+            assert_eq!(s.active_index(), i + 1, "at breakpoint {b}");
+            s.set_slim_size(b - 1e-3);
+            assert_eq!(s.active_index(), i, "just below breakpoint {b}");
+        }
+    }
+
+    #[test]
     fn reset_clears_all_submodels_not_just_active() {
         // reset() must restore EVERY submodel to initial conditions, not only the
         // active one — Model::reset's contract is a full clean slate. The LSTM
@@ -801,6 +964,228 @@ mod tests {
                 "reset left submodel 0 dirty at sample {i}: {got} vs fresh {want}"
             );
         }
+    }
+
+    /// A deterministic, non-constant signal to leave a submodel's state well away
+    /// from the settled one.
+    fn busy_signal(n: usize) -> Vec<f32> {
+        (0..n).map(|i| 0.6 * (i as f32 * 0.37).sin()).collect()
+    }
+
+    /// Select submodel `i` with plain [`Slimmable::select`], push `input` through it,
+    /// and return the output.
+    fn run_on(model: &mut Model, i: usize, input: &[f32]) -> Vec<f32> {
+        model.as_slimmable_mut().unwrap().select(i);
+        let mut io = input.to_vec();
+        model.process_buffer(&mut io);
+        io
+    }
+
+    #[test]
+    fn select_and_reset_starts_the_incoming_submodel_from_the_settled_state() {
+        // Switch away and back. With plain `select` the submodel resumes from the
+        // state it was left in; with `select_and_reset` it must start exactly where
+        // a freshly built (prewarmed) container starts it, as NAM Core's
+        // `SetSlimmableSize` does by resetting the incoming submodel.
+        let probe = vec![0.3_f32; 64];
+        for i in 0..3 {
+            let away = (i + 1) % 3;
+            let want = run_on(&mut container(), i, &probe);
+
+            // Control: the same journey with plain `select` does not land there, so
+            // the assertion below is not vacuous.
+            let mut resumed = container();
+            run_on(&mut resumed, i, &busy_signal(256));
+            resumed.as_slimmable_mut().unwrap().select(away);
+            assert_ne!(
+                run_on(&mut resumed, i, &probe),
+                want,
+                "submodel {i}: plain select is expected to resume stale state"
+            );
+
+            let mut model = container();
+            run_on(&mut model, i, &busy_signal(256));
+            let s = model.as_slimmable_mut().unwrap();
+            s.select(away);
+            s.select_and_reset(i);
+            assert_eq!(s.active_index(), i);
+            let mut got = probe.clone();
+            model.process_buffer(&mut got);
+            assert_eq!(got, want, "submodel {i} did not start from reset state");
+        }
+    }
+
+    #[test]
+    fn select_and_reset_touches_only_the_incoming_submodel() {
+        // NAM Core resets the submodel being switched to and nothing else. Two
+        // containers take the same journey, one switching 0 -> 2 with
+        // `select_and_reset`, the other with `select`; the submodels that were not
+        // switched to must be in the same (dirty) state in both afterwards.
+        let probe = vec![0.3_f32; 64];
+        let mut plain = container();
+        let mut opt_in = container();
+        for m in [&mut plain, &mut opt_in] {
+            run_on(m, 1, &busy_signal(256));
+            run_on(m, 0, &busy_signal(256));
+        }
+        plain.as_slimmable_mut().unwrap().select(2);
+        opt_in.as_slimmable_mut().unwrap().select_and_reset(2);
+        for i in [0, 1] {
+            assert_eq!(
+                run_on(&mut opt_in, i, &probe),
+                run_on(&mut plain, i, &probe),
+                "submodel {i} was not the incoming one and must be left alone"
+            );
+        }
+    }
+
+    #[test]
+    fn select_and_reset_on_the_active_submodel_changes_nothing() {
+        // NAM Core's `SetSlimmableSize` returns early when the submodel does not
+        // change, so the audio in flight is not interrupted. Same here, including
+        // when an out-of-range index clamps onto the submodel that is already active.
+        let probe = vec![0.3_f32; 64];
+        for (active, index) in [(0, 0), (1, 1), (2, 2), (2, 99)] {
+            let mut untouched = container();
+            run_on(&mut untouched, active, &busy_signal(256));
+            let want = run_on(&mut untouched, active, &probe);
+
+            let mut model = container();
+            run_on(&mut model, active, &busy_signal(256));
+            let s = model.as_slimmable_mut().unwrap();
+            s.select_and_reset(index);
+            assert_eq!(s.active_index(), active);
+            let mut got = probe.clone();
+            model.process_buffer(&mut got);
+            assert_eq!(got, want, "active {active}, index {index}: state was reset");
+        }
+    }
+
+    #[test]
+    fn select_and_reset_clamps_out_of_range_and_resets_what_it_lands_on() {
+        let probe = vec![0.3_f32; 64];
+        let want = run_on(&mut container(), 2, &probe);
+
+        let mut model = container();
+        run_on(&mut model, 2, &busy_signal(256));
+        let s = model.as_slimmable_mut().unwrap();
+        s.select(0);
+        s.select_and_reset(99);
+        assert_eq!(s.active_index(), 2, "clamped to last");
+        let mut got = probe.clone();
+        model.process_buffer(&mut got);
+        assert_eq!(
+            got, want,
+            "the clamped-to submodel must start from reset state"
+        );
+    }
+
+    #[test]
+    fn select_and_reset_gives_the_settled_state_on_a_container_built_without_prewarm() {
+        // The incoming submodel gets `Model::reset`, which is the settled state on
+        // either constructor: `from_nam_without_prewarm` still captures it.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/slimmable_container.nam");
+        let nam = NamModel::from_json_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let probe = vec![0.3_f32; 64];
+        for i in 0..3 {
+            let want = run_on(&mut container(), i, &probe);
+            let mut cold = Model::from_nam_without_prewarm(&nam).unwrap();
+            let s = cold.as_slimmable_mut().unwrap();
+            // Come from another submodel, so `i` is the incoming one even when it is
+            // the submodel a fresh container has active (a switch to that is a no-op).
+            s.select((i + 1) % 3);
+            s.select_and_reset(i);
+            let mut got = probe.clone();
+            cold.process_buffer(&mut got);
+            assert_eq!(got, want, "submodel {i}");
+        }
+    }
+
+    #[test]
+    fn select_and_reset_leaves_a_container_built_without_prewarm_mixed() {
+        // The documented consequence of the two rules above on such a container: a
+        // submodel that is switched to is settled, and the one that was active from
+        // the start is never the incoming one, so it stays zero-filled.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/slimmable_container.nam");
+        let nam = NamModel::from_json_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let probe = vec![0.3_f32; 64];
+        let fresh_cold = || Model::from_nam_without_prewarm(&nam).unwrap();
+        let start = fresh_cold().as_slimmable().unwrap().active_index();
+        let zero_filled = run_on(&mut fresh_cold(), start, &probe);
+        let settled = run_on(&mut container(), start, &probe);
+        assert_ne!(
+            zero_filled, settled,
+            "the two starts must differ to tell apart"
+        );
+
+        let mut cold = fresh_cold();
+        cold.as_slimmable_mut().unwrap().select_and_reset(start);
+        let mut got = probe.clone();
+        cold.process_buffer(&mut got);
+        assert_eq!(got, zero_filled, "the starting submodel is left as it was");
+
+        // `Model::reset` is the way out: it settles every submodel, this one included.
+        let mut cold = fresh_cold();
+        cold.reset();
+        assert_eq!(run_on(&mut cold, start, &probe), settled);
+    }
+
+    #[test]
+    fn set_slim_size_and_reset_picks_the_same_submodel_as_set_slim_size() {
+        let mut plain = container();
+        let mut opt_in = container();
+        for v in [0.0, 0.32, 0.33, 0.5, 0.66, 0.99, 1.0, 5.0, -1.0, f32::NAN] {
+            plain.as_slimmable_mut().unwrap().set_slim_size(v);
+            opt_in
+                .as_slimmable_mut()
+                .unwrap()
+                .set_slim_size_and_reset(v);
+            assert_eq!(
+                opt_in.as_slimmable().unwrap().active_index(),
+                plain.as_slimmable().unwrap().active_index(),
+                "dial value {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_slim_size_and_reset_resets_the_submodel_it_crosses_into() {
+        // The dial-flavoured switch-away-and-back: 0.5 is submodel 1, 0.9 submodel 2.
+        let probe = vec![0.3_f32; 64];
+        let want = run_on(&mut container(), 1, &probe);
+
+        let mut model = container();
+        run_on(&mut model, 1, &busy_signal(256));
+        let s = model.as_slimmable_mut().unwrap();
+        s.set_slim_size(0.9);
+        s.set_slim_size_and_reset(0.5);
+        assert_eq!(s.active_index(), 1);
+        let mut got = probe.clone();
+        model.process_buffer(&mut got);
+        assert_eq!(got, want, "submodel 1 did not start from reset state");
+    }
+
+    #[test]
+    fn set_slim_size_and_reset_within_one_submodel_changes_nothing() {
+        // Riding the dial without crossing a breakpoint must not disturb the audio
+        // in flight: 0.4 and 0.6 are both submodel 1.
+        let probe = vec![0.3_f32; 64];
+        let mut untouched = container();
+        run_on(&mut untouched, 1, &busy_signal(256));
+        let want = run_on(&mut untouched, 1, &probe);
+
+        let mut model = container();
+        model.as_slimmable_mut().unwrap().set_slim_size(0.4);
+        let mut busy = busy_signal(256);
+        model.process_buffer(&mut busy);
+        let s = model.as_slimmable_mut().unwrap();
+        s.set_slim_size_and_reset(0.6);
+        assert_eq!(s.active_index(), 1);
+        let mut got = probe.clone();
+        model.process_buffer(&mut got);
+        assert_eq!(got, want, "moving the dial inside a submodel reset it");
     }
 
     #[test]

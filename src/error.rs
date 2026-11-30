@@ -7,8 +7,12 @@ pub enum Error {
     #[error("failed to parse .nam JSON: {0}")]
     Json(#[from] serde_json::Error),
 
-    /// The file was read but its contents are not a valid/supported model.
-    #[error("failed to read .nam file: {0}")]
+    /// The source could not be read: the file given to
+    /// [`NamModel::from_file`](crate::NamModel::from_file) is missing, unreadable
+    /// or not UTF-8 text, or the reader given to
+    /// [`NamModel::from_reader`](crate::NamModel::from_reader) failed. Carries the
+    /// underlying [`std::io::Error`].
+    #[error("failed to read .nam data: {0}")]
     Io(#[from] std::io::Error),
 
     /// The model's `architecture` field is not one this crate can run.

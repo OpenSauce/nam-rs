@@ -170,6 +170,8 @@ fn slimmable_process_and_select_do_not_allocate() {
         m.process_buffer(&mut buffer);
         m.as_slimmable_mut().unwrap().set_slim_size(0.0);
         m.process_buffer(&mut buffer);
+        // The breakpoints are a borrow of the stored thresholds, not a fresh Vec.
+        assert_eq!(m.as_slimmable().unwrap().size_breakpoints().len(), 2);
         // reset() restores *every* submodel's settled state (iterate a Vec, copy into
         // pre-allocated buffers): still allocation-free, so a host may call it on the
         // audio thread. The same goes for the un-prewarmed variant.
@@ -194,6 +196,39 @@ fn parse_fixture(name: &str) -> NamModel {
         .join(name);
     let json = std::fs::read_to_string(path).expect("fixture");
     NamModel::from_json_str(&json).expect("parse model")
+}
+
+#[test]
+fn slimmable_select_and_reset_does_not_allocate() {
+    // `select_and_reset` restores the incoming submodel's settled state (a copy into
+    // pre-allocated buffers) and then writes the index. Checked across every
+    // submodel, on a container from each constructor, with no warm-up call outside
+    // the guard.
+    let nam = parse_fixture("slimmable_container.nam");
+    let mut buffer = vec![0.0_f32; 2100]; // > MAX_BLOCK
+    for mut m in [
+        Model::from_nam(&nam).expect("build container"),
+        Model::from_nam_without_prewarm(&nam).expect("build container"),
+    ] {
+        let n = m.as_slimmable().unwrap().len();
+        assert_no_alloc(|| {
+            // Twice round, so every submodel is switched to both clean and dirty.
+            for i in (0..n).chain(0..n) {
+                m.as_slimmable_mut().unwrap().select_and_reset(i);
+                m.process_buffer(&mut buffer);
+            }
+            // The no-change path, and the clamped one.
+            m.as_slimmable_mut().unwrap().select_and_reset(n - 1);
+            m.as_slimmable_mut().unwrap().select_and_reset(usize::MAX);
+            m.process_buffer(&mut buffer);
+            // The dial-flavoured twin: down to the first submodel, up to the last,
+            // then a move that crosses no breakpoint.
+            for v in [0.0, 1.0, 0.9] {
+                m.as_slimmable_mut().unwrap().set_slim_size_and_reset(v);
+                m.process_buffer(&mut buffer);
+            }
+        });
+    }
 }
 
 #[test]

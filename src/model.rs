@@ -752,7 +752,7 @@ pub struct LayerArrayConfig {
     pub activation_pre_film: FilmConfig,
     /// FiLM: applied to the activation output.
     pub activation_post_film: FilmConfig,
-    /// FiLM: applied to the layer1x1 output (BLENDED branch only, per NAMCore).
+    /// FiLM: applied to the layer1x1 output, under every gating mode.
     pub layer1x1_post_film: FilmConfig,
     /// FiLM: applied to the head1x1 output.
     pub head1x1_post_film: FilmConfig,

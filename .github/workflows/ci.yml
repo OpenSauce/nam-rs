@@ -36,6 +36,29 @@ jobs:
       - name: Doc tests
         run: cargo test --doc
 
+  test-aarch64:
+    # The block conv uses a wider tile on aarch64 (`TILE_T` in
+    # `src/wavenet/conv.rs`) and none of the x86-64 AVX2 dispatch exists there,
+    # so this is the only job that runs the parity and real-time-safety tests on
+    # that code. Formatting and clippy stay in `test`; `RUSTFLAGS` above still
+    # fails this job on a compiler warning that only shows on aarch64.
+    name: test (aarch64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --all-targets
+
+      - name: Doc tests
+        run: cargo test --doc
+
   msrv:
     # Builds the library on the oldest Rust the crate claims to support, so a
     # dependency update that raises the real floor fails here instead of going

@@ -16,7 +16,8 @@ These files pin nam-rs to the reference NAM WaveNet forward pass.
 | `reference_lstm_standard.nam`   | A larger LSTM model (`hidden_size=16`, `num_layers=2`, 3,345 weights), emitted by `make_lstm_models.py`. |
 | `input_lstm_standard.json`      | Input for the standard LSTM model, 2048 samples.            |
 | `expected_output_lstm_standard.json` | Canonical torch LSTM output for `input_lstm_standard.json`. |
-| `slimmable_wavenet.nam`         | NAM Core v0.5.2 `example_models` standalone A2 WaveNet (MIT). Parse/run/RT smoke. |
+| `slimmable_wavenet.nam`         | NAM Core v0.5.2 `example_models` standalone A2 WaveNet (MIT). Parse/run/RT smoke, and the high-gain parity case: its output peaks near 60. |
+| `expected_slimmable_wavenet.json` | NAMCore v0.6.0 prewarmed oracle output for `slimmable_wavenet.nam` on `input_standard.json` (`make_slimmable_wavenet_fixture.py`). Compared from the first sample under the parity bounds, whose per-sample limit scales with the peak. |
 | `slimmable_container.nam`       | NAM Core v0.5.2 `example_models` A2 `SlimmableContainer` (MIT); submodels `[LSTM, WaveNet, WaveNet]`, `max_value [0.33, 0.66, 1.0]`. |
 | `wavenet_a2_feature_test.nam`   | NAM Core v0.6.0 synthetic feature-coverage model (MIT; `wavenet_a2_max.nam` before v0.6.0). Negative test — must error with `UnsupportedFeature`. |
 | `namcore_a2.nam`                | NAM Core v0.6.0 `example_models/A2.nam` (MIT), copied verbatim: a real-size A2 `SlimmableContainer` of two WaveNets (3 and 8 channels, 16-tap conv head, receptive field 6347), `max_value [0.5, 1.0]`. |
@@ -143,11 +144,11 @@ its sources and say to rebuild (see `tests/oracle/README.md`).
 
 The oracle-derived files are the ones written by `make_a2_synthetic_fixtures.py`,
 `make_conv_head_fixture.py`, `make_condition_dsp.py`, `make_condition_dsp_multi.py`,
-`make_post_stack_head.py`, `make_namcore_a2_fixture.py` and `make_prewarm_fixtures.py`.
-Re-running all seven regenerates every one of them and should leave the `.nam`,
-`input_*.json` and `prewarm_samples.json` files unchanged. The `expected_output*.json`
-and `expected_slim_*.json` files come from torch (`gen_fixtures.py`,
-`make_slim_fixtures.py`) and are not touched by the oracle.
+`make_post_stack_head.py`, `make_namcore_a2_fixture.py`, `make_prewarm_fixtures.py` and
+`make_slimmable_wavenet_fixture.py`. Re-running all eight regenerates every one of them
+and should leave the `.nam`, `input_*.json` and `prewarm_samples.json` files unchanged.
+The `expected_output*.json` and `expected_slim_*.json` files come from torch
+(`gen_fixtures.py`, `make_slim_fixtures.py`) and are not touched by the oracle.
 
 Nine digits record every bit of each f32, so a different compiler, math library or CPU
 could plausibly change a regenerated file in its last digit or two with no change in

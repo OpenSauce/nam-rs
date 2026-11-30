@@ -14,8 +14,12 @@ use std::path::Path;
 
 use nam_rs::{Model, NamModel, WaveNet};
 
-/// Max absolute per-sample deviation allowed from the reference output.
-/// NAM Core runs in `f32`; this matches the tolerance NeuralAudio uses for parity.
+mod common;
+
+/// Max absolute per-sample deviation the committed fixtures are held to. They all
+/// peak below 1 and sit far inside it. (NAM Core runs in `f32`; this is the tolerance
+/// NeuralAudio uses.) The parity bounds proper, which also have to hold for loud and
+/// for real models, are in `tests/common/mod.rs`.
 const TOLERANCE: f32 = 1e-5;
 
 fn fixture(name: &str) -> std::path::PathBuf {
@@ -347,86 +351,33 @@ fn a2_synthetic_fixtures_match_namcore_oracle() {
     );
 }
 
-/// End-to-end parity for the real A2 captures (gitignored). For each file, compare
-/// nam-rs against the NAMCore oracle binary on the same input, in steady state.
-/// Skips when the oracle binary or the capture files are absent (e.g. CI).
+/// A model whose output is far above full scale: NAM Core's `slimmable_wavenet.nam`
+/// example peaks near 60. An `f32` rounding error grows with the output level, so
+/// this is the fixture a fixed absolute tolerance cannot hold (it is `2e-5` off in
+/// places, and as accurate as any other model relative to its level). The parity
+/// bounds scale the per-sample limit by the reference's peak for exactly this case.
+/// Both sides are prewarmed and compared from the first sample.
+///
+/// The real captures in `tests/examples/` are checked the same way, from the first
+/// sample, by `real_a2_captures_match_namcore_oracle_from_sample_zero` in
+/// `tests/prewarm.rs`.
 #[test]
-fn real_a2_captures_match_namcore_oracle() {
-    use std::process::Command;
+fn high_gain_model_matches_namcore_oracle() {
+    let json = std::fs::read_to_string(fixture("slimmable_wavenet.nam")).unwrap();
+    let model = NamModel::from_json_str(&json).expect("parse slimmable_wavenet");
+    let mut net = Model::from_nam(&model).expect("slimmable_wavenet builds");
+    let mut got = load_samples("input_standard.json");
+    net.process_buffer(&mut got);
+    let want = load_samples("expected_slimmable_wavenet.json");
 
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let oracle = root.join("tests/oracle/build/oracle");
-    let examples = root.join("tests/examples");
-    if !oracle.exists() {
-        eprintln!("skip: oracle binary not built ({oracle:?})");
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(&examples) else {
-        eprintln!("skip: no tests/examples dir");
-        return;
-    };
-
-    let n = 8192usize;
-    let signal: Vec<f32> = (0..n)
-        .map(|i| (i as f32 * 0.019).sin() * 0.5 + (i as f32 * 0.0031).sin() * 0.2)
-        .collect();
-
-    let mut checked = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("nam") {
-            continue;
-        }
-        let json = std::fs::read_to_string(&path).unwrap();
-        let model = NamModel::from_json_str(&json).unwrap();
-        let mut net = Model::from_nam(&model)
-            .unwrap_or_else(|e| panic!("{:?}: build failed {e:?}", path.file_name().unwrap()));
-        let mut got = signal.clone();
-        net.process_buffer(&mut got);
-
-        // Unique per-iteration scratch paths: keyed by pid + file stem so this test
-        // can never collide with a concurrently-running test (cargo runs test
-        // functions on parallel threads in one process) writing to temp_dir.
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
-        let scratch =
-            std::env::temp_dir().join(format!("nam_rs_oracle_{}_{stem}", std::process::id()));
-        std::fs::create_dir_all(&scratch).unwrap();
-        let in_path = scratch.join("in.json");
-        let out_path = scratch.join("out.json");
-        std::fs::write(&in_path, serde_json::to_string(&signal).unwrap()).unwrap();
-        let status = Command::new(&oracle)
-            .arg(&path)
-            .arg(&in_path)
-            .arg(&out_path)
-            .status()
-            .unwrap();
-        assert!(
-            status.success(),
-            "oracle failed on {:?}",
-            path.file_name().unwrap()
-        );
-        let want: Vec<f32> =
-            serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
-        std::fs::remove_dir_all(&scratch).ok();
-
-        let rf = net.receptive_field();
-        let max_err = got[rf..]
-            .iter()
-            .zip(&want[rf..])
-            .map(|(g, w)| (g - w).abs())
-            .fold(0.0_f32, f32::max);
-        eprintln!(
-            "{:?}: max steady-state err {max_err:.2e}",
-            path.file_name().unwrap()
-        );
-        assert!(
-            max_err <= TOLERANCE,
-            "{:?}: max steady-state error {max_err} > {TOLERANCE}",
-            path.file_name().unwrap()
-        );
-        checked += 1;
-    }
-    eprintln!("real A2 capture parity: checked {checked} file(s)");
+    let diff = common::diff(&got, &want);
+    eprintln!("slimmable_wavenet.nam: {diff}");
+    assert!(
+        diff.peak > 10.0,
+        "this fixture is here for its output level, but peaks at {}",
+        diff.peak
+    );
+    assert!(diff.within_bounds(), "slimmable_wavenet.nam: {diff}");
 }
 
 /// Load `model_file`, run `input_file` through it, and assert steady-state parity

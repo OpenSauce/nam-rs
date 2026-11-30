@@ -19,7 +19,11 @@ use std::path::{Path, PathBuf};
 
 use nam_rs::{Lstm, Model, NamModel, WaveNet};
 
-/// Same tolerance as the parity contract.
+mod common;
+
+/// The per-sample tolerance the committed fixtures are held to, as in
+/// `tests/parity.rs`. The real captures are held to the parity bounds in
+/// `tests/common/mod.rs`.
 const TOLERANCE: f32 = 1e-5;
 
 fn fixture(name: &str) -> PathBuf {
@@ -66,9 +70,14 @@ fn max_err(got: &[f32], want: &[f32]) -> f32 {
 }
 
 /// Plain `from_nam`, run `input_file`, compare the whole output to `expected_file`.
+/// Every fixture that comes through here is held to the parity bounds on the way;
+/// the callers then hold it to the tighter per-sample `TOLERANCE` as well.
 fn default_err(model_file: &str, input_file: &str, expected_file: &str) -> f32 {
     let got = run(&mut build(model_file), &load_samples(input_file));
-    max_err(&got, &load_samples(expected_file))
+    let want = load_samples(expected_file);
+    let diff = common::diff(&got, &want);
+    assert!(diff.within_bounds(), "{model_file}: {diff}");
+    max_err(&got, &want)
 }
 
 /// Select submodel `i` if the model is a container; a no-op otherwise.
@@ -677,9 +686,11 @@ fn run_oracle(model: &Path, signal: &[f32], zero_init: bool) -> Option<Vec<f32>>
     Some(want)
 }
 
-/// Real A2 captures (gitignored) against the live NAMCore oracle from sample 0: the
+/// Real captures (gitignored) against the live NAMCore oracle from sample 0: the
 /// default against the prewarmed oracle, the opt-out against the oracle with prewarm
-/// off. Skips when the oracle binary or the captures are absent (e.g. CI).
+/// off. Held to the parity bounds (`tests/common/mod.rs`): a plain `1e-5` per sample
+/// does not hold for every real model (issue #73). Skips when the oracle binary or
+/// the captures are absent (e.g. CI).
 #[test]
 fn real_a2_captures_match_namcore_oracle_from_sample_zero() {
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/examples");
@@ -692,6 +703,9 @@ fn real_a2_captures_match_namcore_oracle_from_sample_zero() {
         .map(|i| (i as f32 * 0.019).sin() * 0.5 + (i as f32 * 0.0031).sin() * 0.2)
         .collect();
 
+    // Every capture runs before anything is asserted, so one failure does not hide
+    // the others.
+    let mut failures = Vec::new();
     let mut checked = 0;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -711,23 +725,25 @@ fn real_a2_captures_match_namcore_oracle_from_sample_zero() {
 
         let mut model =
             Model::from_nam(&nam).unwrap_or_else(|e| panic!("{name:?}: build failed {e:?}"));
-        let err = max_err(&run(&mut model, &signal), &prewarmed);
-        eprintln!("{name:?}: from_nam vs prewarmed oracle, max err from sample 0 = {err:.2e}");
-        assert!(
-            err <= TOLERANCE,
-            "{name:?}: from_nam max error {err} > {TOLERANCE} (all samples)"
-        );
+        let diff = common::diff(&run(&mut model, &signal), &prewarmed);
+        eprintln!("{name:?}: from_nam vs prewarmed oracle, from sample 0: {diff}");
+        if !diff.within_bounds() {
+            failures.push(format!("{name:?}: from_nam: {diff}"));
+        }
 
         let mut cold = Model::from_nam_without_prewarm(&nam).unwrap();
-        let err = max_err(&run(&mut cold, &signal), &zero_init);
-        eprintln!(
-            "{name:?}: without prewarm vs zero-init oracle, max err from sample 0 = {err:.2e}"
-        );
-        assert!(
-            err <= TOLERANCE,
-            "{name:?}: from_nam_without_prewarm max error {err} > {TOLERANCE} (all samples)"
-        );
+        let diff = common::diff(&run(&mut cold, &signal), &zero_init);
+        eprintln!("{name:?}: without prewarm vs zero-init oracle, from sample 0: {diff}");
+        if !diff.within_bounds() {
+            failures.push(format!("{name:?}: from_nam_without_prewarm: {diff}"));
+        }
         checked += 1;
     }
-    eprintln!("real A2 capture parity from sample 0: checked {checked} file(s)");
+    eprintln!("real capture parity from sample 0: checked {checked} file(s)");
+    assert!(
+        failures.is_empty(),
+        "{} of {checked} real captures outside the parity bounds:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }

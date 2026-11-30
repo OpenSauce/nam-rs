@@ -131,6 +131,46 @@ fn matches_reference_slimmable_container() {
     }
 }
 
+/// NAM Core's own `example_models/A2.nam` (added upstream in v0.6.0): a real-size A2
+/// `SlimmableContainer` of two WaveNets with a 16-tap conv head and a 6347-sample
+/// receptive field. Each submodel is oracled independently by NAMCore v0.6.0
+/// (make_namcore_a2_fixture.py) and compared in steady state.
+#[test]
+fn namcore_a2_example_matches_namcore_oracle() {
+    let json = std::fs::read_to_string(fixture("namcore_a2.nam")).expect("read container");
+    let base = NamModel::from_json_str(&json).expect("parse container");
+    let input = load_samples("input_namcore_a2.json");
+
+    // namcore_a2.nam has exactly 2 submodels; the oracle fixtures are committed per
+    // index, so this range is fixed, not runtime-derived.
+    for i in 0..2 {
+        let expected = load_samples(&format!("expected_namcore_a2_{i}.json"));
+        assert_eq!(
+            input.len(),
+            expected.len(),
+            "fixture length mismatch (submodel {i})"
+        );
+
+        let mut model = Model::from_nam(&base).expect("build container");
+        model.as_slimmable_mut().expect("is slimmable").select(i);
+        let rf = model.receptive_field();
+        assert!(rf < input.len(), "input shorter than receptive field {rf}");
+
+        let mut signal = input.clone();
+        model.process_buffer(&mut signal);
+
+        let max_err = signal[rf..]
+            .iter()
+            .zip(&expected[rf..])
+            .map(|(g, w)| (g - w).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err <= TOLERANCE,
+            "submodel {i}: max steady-state error {max_err} exceeds {TOLERANCE} (skipped rf={rf})"
+        );
+    }
+}
+
 /// LeakyReLU WaveNet parity. No shipped A2 example uses LeakyReLU, so this model is
 /// self-generated (make_leaky_wavenet.py) and oracled through canonical torch.
 #[test]
@@ -261,6 +301,9 @@ fn multi_channel_condition_dsp_matches_namcore_oracle() {
 /// TOLERANCE. CI-safe (committed fixtures; skips cleanly if any are absent).
 #[test]
 fn a2_synthetic_fixtures_match_namcore_oracle() {
+    // Every fixture runs before anything is asserted, so one failure does not hide
+    // the others.
+    let mut failures = Vec::new();
     for name in [
         "grouped",
         "film",
@@ -268,6 +311,9 @@ fn a2_synthetic_fixtures_match_namcore_oracle() {
         "blended",
         "head1x1",
         "bottleneck",
+        // `layer1x1_post_film` outside BLENDED: applied since NAMCore v0.6.0 (#65).
+        "layer1x1_film_none",
+        "layer1x1_film_gated",
     ] {
         let model_file = format!("a2_{name}.nam");
         let in_file = format!("input_a2_{name}.json");
@@ -290,11 +336,15 @@ fn a2_synthetic_fixtures_match_namcore_oracle() {
             .zip(&expected[rf..])
             .map(|(g, w)| (g - w).abs())
             .fold(0.0_f32, f32::max);
-        assert!(
-            max_err <= TOLERANCE,
-            "a2_{name}: max steady-state err {max_err} > {TOLERANCE}"
-        );
+        eprintln!("a2_{name}: max steady-state err {max_err:.3e}");
+        if max_err > TOLERANCE {
+            failures.push(format!("a2_{name}: {max_err:e}"));
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "max steady-state err > {TOLERANCE}: {failures:?}"
+    );
 }
 
 /// End-to-end parity for the real A2 captures (gitignored). For each file, compare

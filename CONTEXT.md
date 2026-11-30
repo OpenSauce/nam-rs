@@ -33,7 +33,7 @@ _Avoid_: Variant, sub-network, branch
 
 **Slim size**:
 The width dial on a SlimmableContainer — which submodel is active, as a CPU/quality
-trade-off. The available settings are its breakpoints.
+trade-off. The values at which the active submodel changes are its breakpoints.
 _Avoid_: Quality, level, tier
 
 **Breakpoint**:
@@ -52,8 +52,9 @@ convolutions after the last layer array. `head_scale` is the output gain, not a 
 
 **Parity**:
 Numeric agreement with the reference implementations for the same file and input, from the
-first sample: a bound on the error-to-signal ratio and a bound on any one sample. The crate
-doc's design contract states the two bounds, and it is the only place that does.
+first sample: a bound on the error-to-signal ratio and a bound on any one sample. The two
+bounds are constants in `tests/common/mod.rs`, which the crate doc's design contract
+restates for users.
 Unqualified "parity" always means this.
 
 **Feature coverage**:

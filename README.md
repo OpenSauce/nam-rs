@@ -7,8 +7,10 @@
 
 Pure-Rust, real-time-safe inference for [Neural Amp Modeler](https://www.neuralampmodeler.com/) (NAM) `.nam` models.
 
-Load a `.nam` file, hand it blocks of audio, get the amp back. It is built for the audio
-thread: a JACK callback, a VST3/CLAP `process()`, or any real-time audio graph.
+NAM is an open-source way to capture guitar amps and pedals as neural networks, and a
+capture is shared as a `.nam` file. Load one, hand it blocks of audio, get the amp back.
+`nam-rs` is built for the audio thread: a JACK callback, a VST3/CLAP `process()`, or any
+real-time audio graph.
 
 - **Pure Rust.** No C++ toolchain, no FFI, no build script. Three dependencies: `serde`,
   `serde_json` and `thiserror`.
@@ -20,7 +22,7 @@ thread: a JACK callback, a VST3/CLAP `process()`, or any real-time audio graph.
 - **Fast.** A typical amp model uses about 4% of one CPU core on a desktop machine,
   which leaves the rest for your signal chain. The fastest code path for your CPU is
   picked automatically, with no compiler flags to set.
-- **Current.** WaveNet, LSTM and NAM's second-generation A2 models, including the
+- **Covers A2.** WaveNet, LSTM and NAM's second-generation A2 models, including the
   slimmable ones that trade quality for CPU on a dial.
 
 ## Install
@@ -30,6 +32,9 @@ cargo add nam-rs
 ```
 
 MSRV: Rust 1.71.
+
+This README tracks `main`, which can be ahead of the latest release.
+[docs.rs](https://docs.rs/nam-rs) always matches the published crate.
 
 ## Usage
 
@@ -51,7 +56,7 @@ fn main() -> Result<(), nam_rs::Error> {
 }
 ```
 
-A model that is already in memory (a download, an archive entry, one embedded in your
+A `.nam` that is already in memory (a download, an archive entry, one embedded in your
 binary) loads without touching the filesystem: `NamModel::from_slice()` takes bytes,
 `from_json_str()` takes text, and `from_reader()` takes any `io::Read`.
 
@@ -61,6 +66,10 @@ Two runnable examples live in [`examples/`](examples/):
 cargo run --release --example run_model -- path/to/model.nam   # load it, run it, print stats
 cargo run --release --example streaming -- path/to/model.nam   # the full block-wise host loop
 ```
+
+Need a `.nam` to try it with? [TONE3000](https://www.tone3000.com) is a catalogue of
+captures to download, and [tone3000-rs](https://github.com/OpenSauce/tone3000-rs) is a
+Rust client for it.
 
 ### Slimmable models
 
@@ -82,11 +91,21 @@ fn main() -> Result<(), nam_rs::Error> {
 }
 ```
 
+Switching leaves the incoming submodel in the state it last had, where NAM Core resets
+it. `set_slim_size_and_reset()` does what NAM Core does; the
+[crate docs](https://docs.rs/nam-rs) explain the difference.
+
 ## Integration notes
 
 **Mono, one per channel.** A `Model` takes mono in and gives mono out, and keeps its own
-state. For stereo, build one per channel. It is `Send + Sync`, so build it on a worker
-thread and move it to the audio thread.
+state. For stereo, build one per channel.
+
+**Threads.** A `Model` is `Send + Sync`: build it on a worker thread, where allocating is
+fine, and move it to the audio thread.
+
+**No added latency, any block size.** Each output sample depends only on the input up to
+that sample, so there is no lookahead for a host to compensate. `process_buffer` takes a
+block of any length.
 
 **Sample rate.** A `.nam` expects audio at the rate it was captured
 (`Model::expected_sample_rate()`, 48 kHz if the file omits it). `nam-rs` does not
@@ -143,11 +162,8 @@ on the [releases page](https://github.com/OpenSauce/nam-rs/releases).
 
 ## Used by
 
-- [rustortion](https://github.com/OpenSauce/rustortion), a low-latency guitar amp
-  simulator, runs its NAM stage on `nam-rs`.
-- [tone3000-rs](https://github.com/OpenSauce/tone3000-rs) is a Rust client for
-  [TONE3000](https://www.tone3000.com), a catalogue of `.nam` captures to download and
-  load here.
+[rustortion](https://github.com/OpenSauce/rustortion), a low-latency guitar amp
+simulator, runs its NAM stage on `nam-rs`.
 
 ## Development
 

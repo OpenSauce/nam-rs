@@ -228,7 +228,9 @@
 //! may not state different rates, and either may state none. A WaveNet and its
 //! `condition_dsp` must state the same rate, or neither may state one: there a rate
 //! stated on one side only is a mismatch too, and the 48 kHz default does not stand
-//! in for the missing one.
+//! in for the missing one. In both rules a `sample_rate` of `null` counts as none
+//! stated, where NAM Core refuses any file that has one; so does `-1`, NAM Core's own
+//! value for a rate it does not know.
 //!
 //! ## Processing boundary
 //!

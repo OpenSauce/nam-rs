@@ -855,7 +855,7 @@ fn check_condition_dsp_sample_rate(model: &NamModel, cfg: &WaveNetConfig) -> Res
     if nested_rate != rate {
         let in_words = |rate: Option<f64>| match rate {
             Some(hz) => format!("{hz} Hz"),
-            None => "unknown".to_owned(),
+            None => "none stated".to_owned(),
         };
         return Err(Error::UnsupportedFeature(format!(
             "condition_dsp has a different sample rate ({}) from its WaveNet ({})",

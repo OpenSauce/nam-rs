@@ -854,7 +854,7 @@ fn the_error_for_a_condition_dsp_at_another_sample_rate_names_both_rates() {
     // The two files of issue #88, and the same two with the rate left out of the
     // nested model.
     for name in ["condition_dsp_linear.nam", "wavenet_condition_dsp.nam"] {
-        for (condition_dsp, in_words) in [("44100", "44100 Hz"), (NONE, "unknown")] {
+        for (condition_dsp, in_words) in [("44100", "44100 Hz"), (NONE, "none stated")] {
             let model = parse(&condition_dsp_at(name, "48000", condition_dsp));
             let Err(Error::UnsupportedFeature(why)) = Model::from_nam(&model) else {
                 panic!("{name}: a condition_dsp at {condition_dsp} under 48000 loaded");

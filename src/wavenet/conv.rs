@@ -22,6 +22,36 @@
 /// longer inputs to this. Scratch is sized to it up front (off the audio thread).
 pub(super) const MAX_BLOCK: usize = 1024;
 
+/// The history a `kernel`-tap convolution at `dilation` keeps, as `(hist_len, stride)`:
+/// how many past columns a tap can reach, and how many columns of storage each input
+/// channel gets to hold them (see [`Conv1d`]). A 1x1 convolution has `(0, 0)`.
+///
+/// `None` if `kernel` is zero or either number overflows `usize`.
+///
+/// This is the only place the arithmetic lives. [`Conv1d::new_grouped`] sizes its
+/// buffer from it and the `WaveNet` builder checks it before anything is allocated,
+/// so the check and the allocation cannot drift apart.
+pub(super) fn history_geometry(kernel: usize, dilation: usize) -> Option<(usize, usize)> {
+    let hist_len = kernel.checked_sub(1)?.checked_mul(dilation)?;
+    // At least a full block past the history, and at least the history
+    // again, so the move to the front copies no more than it frees.
+    let stride = if hist_len == 0 {
+        0
+    } else {
+        hist_len.checked_add(hist_len.max(MAX_BLOCK))?
+    };
+    Some((hist_len, stride))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: the `f32`s of history every [`Conv1d`] built on this thread has
+    /// allocated. A test zeroes it, builds a model, and compares the total with what
+    /// the `WaveNet` builder's size check predicted from the config.
+    pub(super) static HISTORY_ALLOCATED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// A dilated causal convolution with a pre-allocated planar history (no
 /// allocation on the audio thread).
 ///
@@ -127,18 +157,14 @@ impl Conv1d {
         if let Some(b) = &bias {
             assert_eq!(b.len(), out_ch, "conv bias count");
         }
-        let hist_len = (kernel - 1)
-            .checked_mul(dilation)
-            .expect("conv history overflows usize");
-        // At least a full block past the history, and at least the history
-        // again, so the move to the front copies no more than it frees.
-        let stride = if hist_len == 0 {
-            0
-        } else {
-            hist_len
-                .checked_add(hist_len.max(MAX_BLOCK))
-                .expect("conv history overflows usize")
-        };
+        // `WaveNet::build` has already bounded this for every conv it builds (see
+        // `MAX_RECEPTIVE_FIELD` and `MAX_HISTORY_FLOATS`), so a config cannot get here
+        // with a history that overflows or is too large to allocate.
+        let (hist_len, stride) =
+            history_geometry(kernel, dilation).expect("conv history overflows usize");
+        let hist = vec![0.0; in_ch * stride];
+        #[cfg(test)]
+        HISTORY_ALLOCATED.with(|total| total.set(total.get() + hist.len()));
         Self {
             in_ch,
             out_ch,
@@ -149,7 +175,7 @@ impl Conv1d {
             weights,
             bias,
             hist_len,
-            hist: vec![0.0; in_ch * stride],
+            hist,
             stride,
             w: hist_len,
             settled: Vec::new(),
@@ -447,6 +473,24 @@ mod tests {
                 out.clone()
             })
             .collect()
+    }
+
+    #[test]
+    fn history_geometry_is_checked() {
+        // A 1x1 keeps no history, whatever its dilation.
+        assert_eq!(history_geometry(1, 1), Some((0, 0)));
+        assert_eq!(history_geometry(1, usize::MAX), Some((0, 0)));
+        // Short histories get a full block of headroom, long ones their own length.
+        assert_eq!(history_geometry(3, 4), Some((8, 8 + MAX_BLOCK)));
+        assert_eq!(history_geometry(3, 1024), Some((2048, 4096)));
+        // A zero kernel, a history length that overflows, a buffer that overflows.
+        assert_eq!(history_geometry(0, 1), None);
+        assert_eq!(history_geometry(3, usize::MAX / 2 + 1), None);
+        assert_eq!(history_geometry(3, usize::MAX / 4 + 1), None);
+        // And what the builder relies on: the buffer it gets is the one checked.
+        let conv = Conv1d::new(2, 1, 3, 4, vec![0.0; 6], None);
+        assert_eq!((conv.hist_len, conv.stride), (8, 8 + MAX_BLOCK));
+        assert_eq!(conv.hist.len(), 2 * (8 + MAX_BLOCK));
     }
 
     /// Expected values taken verbatim from NeuralAmpModelerCore's

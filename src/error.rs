@@ -25,7 +25,9 @@ pub enum Error {
 
     /// A `.nam` config uses a feature this crate does not yet implement (e.g.
     /// multi-channel input, a post-stack head with more than one output channel,
-    /// mixed gating modes within one layer array, or an empty container).
+    /// mixed gating modes within one layer array, or an empty container), or its
+    /// parts do not fit together (e.g. a layer array whose `input_size` is not the
+    /// channel count of the array before it, or a convolution with no channels).
     /// Rejected explicitly rather than silently mis-run — see the crate-level
     /// docs for the full list of supported and rejected features.
     #[error("unsupported model feature: {0}")]
@@ -41,9 +43,33 @@ pub enum Error {
         found: usize,
     },
 
-    /// The `config`'s declared dimensions are so large that the implied weight
-    /// count overflows `usize`, so the model cannot be built. Indicates a corrupt
-    /// or adversarial file rather than a real capture.
+    /// The `config` describes a model too large to build. Indicates a corrupt or
+    /// adversarial file rather than a real capture. It is returned when any of these
+    /// holds:
+    ///
+    /// - The declared dimensions imply a weight count that overflows `usize`.
+    /// - A WaveNet's prewarm length
+    ///   ([`Model::prewarm_samples`](crate::Model::prewarm_samples)) is more than
+    ///   `2^20` samples, about 22 seconds at 48 kHz. That is the WaveNet's receptive
+    ///   field, with the receptive field of a nested `condition_dsp` counted in. The
+    ///   one case where it is longer is an LSTM among the nested models: an LSTM has
+    ///   no receptive field but prewarms for half a second (24,000 samples at
+    ///   48 kHz), and that counts too. Such a model is refused at a receptive field
+    ///   that much below `2^20`. Loading keeps a receptive field of history per
+    ///   channel and runs the model over the prewarm length.
+    /// - The convolution history of all the file's WaveNets together, every
+    ///   submodel and nested `condition_dsp` included, is more than `2^26` values
+    ///   (256 MiB).
+    ///
+    /// The model that is too large is never built: each check runs before that model
+    /// allocates anything. What the loader had already built by then, a nested
+    /// `condition_dsp` or the submodels that come before it in a container, passed
+    /// the same checks, so it is within the same ceilings; it is dropped with the
+    /// error.
+    ///
+    /// Real models are orders of magnitude below both ceilings: NAM's standard
+    /// WaveNet has a receptive field of 4093 samples and keeps about 0.3 million
+    /// values of history.
     #[error("model config dimensions are too large to be valid")]
     ConfigTooLarge,
 }

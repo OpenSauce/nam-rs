@@ -173,6 +173,13 @@ pub(crate) fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (s + s * p))
 }
 
+/// How far the fast [`tanh`] and [`sigmoid`] may be from the exact functions, at
+/// any input. `fast_tanh_and_sigmoid_stay_close_to_f64` holds them to it. A test of
+/// anything computed through them has to allow at least this much: a tighter bound
+/// passes only for as long as the approximation is closer than it promises to be.
+#[cfg(test)]
+pub(super) const APPROX_ERROR_BOUND: f64 = 3e-7;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,8 +263,11 @@ mod tests {
             tanh_err = tanh_err.max((tanh(x) as f64 - xf.tanh()).abs());
             sigmoid_err = sigmoid_err.max((sigmoid(x) as f64 - 1.0 / (1.0 + (-xf).exp())).abs());
         }
-        assert!(tanh_err < 3e-7, "tanh error {tanh_err:e}");
-        assert!(sigmoid_err < 3e-7, "sigmoid error {sigmoid_err:e}");
+        assert!(tanh_err < APPROX_ERROR_BOUND, "tanh error {tanh_err:e}");
+        assert!(
+            sigmoid_err < APPROX_ERROR_BOUND,
+            "sigmoid error {sigmoid_err:e}"
+        );
     }
 
     #[test]

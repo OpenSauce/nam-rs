@@ -62,6 +62,15 @@ impl Lstm {
             )));
         }
 
+        // A layer with no hidden units has no weights, so the weight count below would
+        // say nothing about `num_layers`, and `num_layers` sizes an allocation. Such a
+        // model computes nothing in any case: its output is the head bias.
+        if cfg.hidden_size == 0 {
+            return Err(Error::UnsupportedFeature("lstm hidden_size == 0".into()));
+        }
+
+        // With `hidden_size >= 1` every layer consumes weights, so once the count
+        // matches the file, `num_layers` is bounded by the file's own length.
         let expected = expected_weight_count(cfg)?;
         if expected != model.weights.len() {
             return Err(Error::WeightCountMismatch {
@@ -221,20 +230,27 @@ const MAX_PREWARM_SAMPLES: usize = 384_000;
 /// Uses checked arithmetic: an absurd or adversarial config whose dimensions overflow
 /// `usize` returns [`Error::ConfigTooLarge`] rather than panicking (debug) or wrapping
 /// to a wrong, small count (release).
+///
+/// The count is worked out in closed form, not by walking the layers: `num_layers`
+/// comes straight from the file, and a loop over it would run for as long as the file
+/// said to.
 fn expected_weight_count(cfg: &LstmConfig) -> Result<usize, Error> {
     let mul = |a: usize, b: usize| a.checked_mul(b).ok_or(Error::ConfigTooLarge);
     let add = |a: usize, b: usize| a.checked_add(b).ok_or(Error::ConfigTooLarge);
 
     let h = cfg.hidden_size;
-    let mut total = 0usize;
-    for layer in 0..cfg.num_layers {
-        let in_dim = if layer == 0 { cfg.input_size } else { h };
-        total = add(total, mul(mul(4, h)?, add(in_dim, h)?)?)?; // combined W
-        total = add(total, mul(4, h)?)?; // bias
-        total = add(total, h)?; // h0
-        total = add(total, h)?; // c0
+    // One layer reading `in_dim` inputs: combined W, bias, h0, c0.
+    let layer = |in_dim: usize| -> Result<usize, Error> {
+        let w = mul(mul(4, h)?, add(in_dim, h)?)?;
+        add(add(w, mul(4, h)?)?, mul(2, h)?)
+    };
+    let mut total = add(h, 1)?; // head weight + bias
+    if cfg.num_layers > 0 {
+        // The first layer reads the input; every later one reads the layer below.
+        total = add(total, layer(cfg.input_size)?)?;
+        total = add(total, mul(cfg.num_layers - 1, layer(h)?)?)?;
     }
-    add(add(total, h)?, 1) // head weight + bias
+    Ok(total)
 }
 
 #[cfg(test)]

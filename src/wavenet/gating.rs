@@ -150,7 +150,18 @@ impl Gating {
 
 #[cfg(test)]
 mod tests {
+    use super::super::activation::APPROX_ERROR_BOUND;
     use super::*;
+
+    /// How close a gate's output has to be to the same formula worked out with
+    /// `std`'s `tanh` and `exp`.
+    ///
+    /// The gate goes through the fast `tanh` and `sigmoid`, and each may be
+    /// [`APPROX_ERROR_BOUND`] from exact. To first order a gated output `p·s` is then
+    /// off by `Δp·s + p·Δs`, and a blended one `α·p + (1 − α)·z` by
+    /// `Δα·(p − z) + α·Δp`. For the inputs these tests use, that is at most two
+    /// bounds. A third covers `f32` rounding, in the reference and in the gate.
+    const GATE_TOLERANCE: f32 = 3.0 * APPROX_ERROR_BOUND as f32;
 
     #[test]
     fn row_counts_follow_mode() {
@@ -204,13 +215,13 @@ mod tests {
         let want0 = 0.5_f32.tanh() * sig(1.0);
         let want1 = (-0.5_f32).tanh() * sig(-1.0);
         assert!(
-            (out[0] - want0).abs() < 1e-7,
+            (out[0] - want0).abs() < GATE_TOLERANCE,
             "out0={} want={}",
             out[0],
             want0
         );
         assert!(
-            (out[1] - want1).abs() < 1e-7,
+            (out[1] - want1).abs() < GATE_TOLERANCE,
             "out1={} want={}",
             out[1],
             want1
@@ -231,7 +242,7 @@ mod tests {
         );
         let mut out = [0.0_f32];
         g.process_sample(&[-2.0, 0.0], &mut out);
-        assert!((out[0] - (-1.0)).abs() < 1e-7, "out={}", out[0]);
+        assert!((out[0] - (-1.0)).abs() < GATE_TOLERANCE, "out={}", out[0]);
     }
 
     #[test]
@@ -252,13 +263,13 @@ mod tests {
         let want0 = a0 * 0.5_f32.tanh() + (1.0 - a0) * 0.5;
         let want1 = a1 * (-1.0_f32).tanh() - (1.0 - a1);
         assert!(
-            (out[0] - want0).abs() < 1e-7,
+            (out[0] - want0).abs() < GATE_TOLERANCE,
             "out0={} want={}",
             out[0],
             want0
         );
         assert!(
-            (out[1] - want1).abs() < 1e-7,
+            (out[1] - want1).abs() < GATE_TOLERANCE,
             "out1={} want={}",
             out[1],
             want1

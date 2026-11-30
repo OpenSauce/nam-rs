@@ -35,20 +35,26 @@ const LANES: usize = 16;
 /// That is how NAM Core reads the file, and how the Python trainer writes it since
 /// its tap-order fix (neural-amp-modeler #697). Trainer releases up to and
 /// including 0.13.0 wrote the taps the other way round: a file exported by one of
-/// them plays time-reversed in NAM Core, and so it does here.
+/// them plays time-reversed in NAM Core, and so it does here. Nothing in the file
+/// says which order it is in, since the fix came with no change of file version,
+/// so neither loader can tell. To repair such a file, reverse its first
+/// `receptive_field` weights and leave the bias last, or export it again with a
+/// trainer that has the fix.
 ///
 /// # What is not here
 ///
 /// - **Other channel shapes.** NAM Core also runs a Linear with several inputs or
 ///   outputs. This crate is mono: anything but one input and one output is refused
 ///   with [`Error::UnsupportedFeature`].
-/// - **Resampling.** NAM Core resamples the response when it is run at another rate
-///   than the file's. This crate never resamples a model: feed it audio at
+/// - **Resampling.** NAM Core resamples the response of a top-level Linear, or of
+///   one that is a container's active submodel, when the file states its rate and
+///   the model is run at another. This crate never resamples a model: feed it audio at
 ///   [`Model::expected_sample_rate`](crate::Model::expected_sample_rate).
 /// - **FFT convolution.** NAM Core switches to a partitioned FFT above 1024 taps.
 ///   Here every response is convolved directly, which costs one multiply and one add
 ///   per tap for every sample. The config's `implementation` hint, which picks
-///   between the two in NAM Core, is ignored.
+///   between the two in NAM Core, is ignored whatever it holds: a file with a value
+///   NAM Core does not know loads here, where NAM Core refuses it.
 /// - **Loading a `.wav`.** A response comes from a `.nam` file only.
 ///
 /// # State

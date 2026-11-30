@@ -18,7 +18,7 @@
 
 use std::path::Path;
 
-use nam_rs::{Error, Lstm, Model, NamModel, WaveNet};
+use nam_rs::{Error, Linear, Lstm, Model, NamModel, WaveNet};
 use serde_json::{json, Value};
 
 fn fixture(name: &str) -> Value {
@@ -406,6 +406,155 @@ fn an_lstm_layer_count_the_weights_cannot_back_is_an_error_not_a_hang() {
             "num_layers {num_layers}"
         );
     }
+}
+
+// ---- Linear ----
+//
+// A Linear's one size is `receptive_field`, the length of its response, and the
+// history it allocates is that long. Every tap is a weight in the file, so the weight
+// count does pin it down, provided the count is checked before anything is allocated.
+
+fn linear_file(config: Value, weights: usize) -> Value {
+    json!({
+        "version": "0.5.4",
+        "architecture": "Linear",
+        "sample_rate": 48000,
+        "config": config,
+        "weights": vec![0.5; weights]
+    })
+}
+
+fn linear(config: Value, weights: usize) -> NamModel {
+    parse(&linear_file(config, weights))
+}
+
+/// Every way of building a Linear from `model` fails, with an error `expected` accepts.
+fn assert_linear_refused(model: &NamModel, what: &str, expected: impl Fn(&Error) -> bool) {
+    let raw = Linear::new(model).expect_err(what);
+    assert!(expected(&raw), "{what}: Linear::new gave {raw:?}");
+    let built = Model::from_nam(model).expect_err(what);
+    assert!(expected(&built), "{what}: Model::from_nam gave {built:?}");
+    let cold = Model::from_nam_without_prewarm(model).expect_err(what);
+    assert!(
+        expected(&cold),
+        "{what}: Model::from_nam_without_prewarm gave {cold:?}"
+    );
+}
+
+#[test]
+fn a_linear_response_longer_than_its_weights_is_an_error_not_an_abort() {
+    // NAM Core sizes its input buffer from `receptive_field` before it looks at the
+    // weights: it allocates a buffer that long, or fails trying. Here the count is
+    // compared first, so nothing is allocated for any of these. (Four weights are
+    // too many for the first length and too few for the rest.)
+    for receptive_field in [2, 5, 1 << 28, 1 << 40, 1 << 62, u64::MAX - 1] {
+        for bias in [false, true] {
+            let model = linear(
+                json!({ "receptive_field": receptive_field, "bias": bias }),
+                4,
+            );
+            assert_linear_refused(
+                &model,
+                &format!("receptive_field {receptive_field}, bias {bias}"),
+                |e| {
+                    matches!(e, Error::WeightCountMismatch { expected, found: 4 }
+                        if *expected as u64 == receptive_field + u64::from(bias))
+                },
+            );
+        }
+    }
+    // One more weight than `usize` can count: the bias on top of `usize::MAX` taps.
+    let model = linear(json!({ "receptive_field": u64::MAX, "bias": true }), 4);
+    assert_linear_refused(&model, "usize::MAX taps and a bias", |e| {
+        matches!(e, Error::ConfigTooLarge)
+    });
+}
+
+#[test]
+fn a_linear_with_no_taps_is_an_error() {
+    // NAM Core runs this one: its output is the bias, or silence. It is refused here
+    // like the other zero widths, as a model that computes nothing.
+    for (bias, weights) in [(false, 0), (true, 1), (false, 7)] {
+        let model = linear(json!({ "receptive_field": 0, "bias": bias }), weights);
+        assert_linear_refused(
+            &model,
+            &format!("bias {bias}"),
+            |e| matches!(e, Error::UnsupportedFeature(why) if why.contains("receptive_field")),
+        );
+    }
+}
+
+#[test]
+fn a_linear_with_other_channel_counts_is_an_error_that_names_them() {
+    // NAM Core runs the first three shapes (and refuses the rest). Each file carries
+    // the weights NAM Core's layout asks for at two taps, so it is the shape that is
+    // refused here and not the weight count.
+    for (in_channels, out_channels, weights) in [
+        (2, 2, 2),
+        (1, 2, 4),
+        (2, 1, 4),
+        (2, 3, 6),
+        (0, 0, 2),
+        (1, 0, 2),
+    ] {
+        let model = linear(
+            json!({
+                "receptive_field": 2, "bias": false,
+                "in_channels": in_channels, "out_channels": out_channels
+            }),
+            weights,
+        );
+        let shape = format!("{in_channels} input and {out_channels} output");
+        assert_linear_refused(
+            &model,
+            &shape,
+            |e| matches!(e, Error::UnsupportedFeature(why) if why.contains(&shape)),
+        );
+    }
+
+    // Left out of the file, both counts are 1, as in NAM Core.
+    let mono = linear(json!({ "receptive_field": 2, "bias": false }), 2);
+    loads_and_runs(&mono, "a Linear with no channel counts");
+}
+
+#[test]
+fn a_crafted_linear_is_refused_wherever_it_is_nested() {
+    let too_long = linear_file(json!({ "receptive_field": 1u64 << 40, "bias": false }), 4);
+
+    let mut outer = fixture("condition_dsp_mono.nam");
+    outer["config"]["condition_dsp"] = too_long.clone();
+    assert!(
+        matches!(
+            Model::from_nam(&parse(&outer)),
+            Err(Error::WeightCountMismatch { .. })
+        ),
+        "as a condition_dsp"
+    );
+
+    let mut container = fixture("slimmable_container.nam");
+    container["config"]["submodels"][0]["model"] = too_long;
+    assert!(
+        matches!(
+            Model::from_nam(&parse(&container)),
+            Err(Error::WeightCountMismatch { .. })
+        ),
+        "as a container submodel"
+    );
+}
+
+#[test]
+fn a_linear_condition_dsp_counts_toward_the_wavenet_receptive_field_ceiling() {
+    // On its own a Linear has no ceiling: it cannot be longer than the weights the
+    // file carries. Nested, its taps are part of the receptive field of the WaveNet
+    // around it, which is held to 2^20 samples for the whole chain.
+    let taps = 1usize << 20;
+    let long = linear_file(json!({ "receptive_field": taps, "bias": false }), taps);
+    let alone = Model::from_nam(&parse(&long)).expect("a 2^20-tap Linear loads");
+    assert_eq!(alone.receptive_field(), taps);
+
+    let mut outer = fixture("condition_dsp_mono.nam");
+    outer["config"]["condition_dsp"] = long;
+    assert_too_large(&parse(&outer), "a WaveNet over a 2^20-tap Linear");
 }
 
 // ---- Shapes NAM Core refuses outright ----

@@ -22,9 +22,8 @@ states them for users.
 
 `CONTEXT.md` is the glossary. Read it before writing any doc comment, README text,
 commit, issue or PR, then use its terms and keep to its _Avoid_ lists. The one most often
-misused: **parity** is the
-numeric claim only, and how much of NAM Core's feature surface is implemented is
-**feature coverage**.
+misused: **parity** is the numeric claim only, and how much of NAM Core's feature surface
+is implemented is **feature coverage**.
 
 ## The published surface
 

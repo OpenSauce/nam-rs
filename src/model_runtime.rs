@@ -614,7 +614,8 @@ const _: () = {
 ///   is the full one.
 /// - **A submodel at another sample rate.** Every submodel runs on the same audio.
 ///   A rate a file does not state is unknown and matches anything, on either side,
-///   as in NAM Core.
+///   as in NAM Core. (A WaveNet's `condition_dsp` is held to a stricter rule, where
+///   unknown matches only unknown: that check is in [`WaveNet::new`].)
 fn check_container(model: &NamModel, cfg: &SlimmableConfig) -> Result<(), Error> {
     for (i, pair) in cfg.submodels.windows(2).enumerate() {
         if pair[1].max_value <= pair[0].max_value {
@@ -635,9 +636,9 @@ fn check_container(model: &NamModel, cfg: &SlimmableConfig) -> Result<(), Error>
             )));
         }
     }
-    if let Some(rate) = model.sample_rate {
+    if let Some(rate) = model.known_sample_rate() {
         for (i, sm) in cfg.submodels.iter().enumerate() {
-            if sm.model.sample_rate.is_some_and(|sub| sub != rate) {
+            if sm.model.known_sample_rate().is_some_and(|sub| sub != rate) {
                 return Err(Error::UnsupportedFeature(format!(
                     "SlimmableContainer submodel {i} has a different sample rate from \
                      the container ({rate} Hz)"

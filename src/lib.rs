@@ -134,7 +134,8 @@
 //! channels, grouped convolutions whose channel counts are not divisible by the group
 //! count, a layer with no `layer1x1` whose bottleneck is not as wide as its channels,
 //! a container with no submodels, one whose `max_value`s do not ascend to at least
-//! 1.0, or one with a submodel at another sample rate, and similar. Most of these NAM
+//! 1.0, one with a submodel at another sample rate, a WaveNet whose `condition_dsp`
+//! is at another sample rate (see "Sample rate" below), and similar. Most of these NAM
 //! Core refuses too, or runs only through undefined behaviour. Three it does run are
 //! refused here all the same, because a zero width leaves a size in the file that
 //! nothing bounds, and their output is silence or a constant: an LSTM with
@@ -220,6 +221,16 @@
 //! wrong output, because the model's dilations and recurrence are defined in samples,
 //! not in seconds. A Linear is no exception: NAM Core resamples an impulse response
 //! to the rate it is run at, and `nam-rs` runs the taps as the file stores them.
+//!
+//! A nested model has a `sample_rate` of its own, and it runs on the same audio as
+//! the model around it. A file whose models disagree is refused at load with
+//! [`Error::UnsupportedFeature`], by NAM Core's two rules. A container and a submodel
+//! may not state different rates, and either may state none. A WaveNet and its
+//! `condition_dsp` must state the same rate, or neither may state one: there a rate
+//! stated on one side only is a mismatch too, and the 48 kHz default does not stand
+//! in for the missing one. In both rules a `sample_rate` of `null` counts as none
+//! stated, where NAM Core refuses any file that has one; so does `-1`, NAM Core's own
+//! value for a rate it does not know.
 //!
 //! ## Processing boundary
 //!

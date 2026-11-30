@@ -7,11 +7,20 @@
 
 Pure-Rust, real-time-safe inference for [Neural Amp Modeler](https://www.neuralampmodeler.com/) (NAM) `.nam` models.
 
-Loads a `.nam` file and runs its neural-network forward pass with **no heap allocation
-on the audio thread** — suitable for a JACK callback, a VST3/CLAP `process()`, or any
-real-time audio graph. Output is checked against the reference Python and C++
-implementations from the first sample: across 109 real captures it differs from NAM
-Core by less than −129 dBFS RMS, and by at most `1.3e-5` on any one sample.
+Load a `.nam` file, hand it blocks of audio, get the amp back. It is built for the audio
+thread: a JACK callback, a VST3/CLAP `process()`, or any real-time audio graph.
+
+- **Pure Rust.** No C++ toolchain, no FFI, no build script. Three dependencies: `serde`,
+  `serde_json` and `thiserror`.
+- **Real-time safe.** Processing allocates nothing, takes no locks and makes no system
+  calls. A test enforces that for every architecture.
+- **Matches the reference.** Output is checked against the Python and C++ implementations
+  from the first sample. Across 109 real captures it differs from NAM Core by less than
+  −129 dBFS RMS, and by at most `1.3e-5` on any one sample.
+- **Fast.** A standard WaveNet runs about 23× faster than real time on one core, with an
+  AVX2 build selected at run time on x86-64.
+- **Current.** WaveNet, LSTM and NAM's second-generation A2 models, including the
+  slimmable ones that trade quality for CPU on a dial.
 
 ## Install
 
@@ -41,70 +50,103 @@ fn main() -> Result<(), nam_rs::Error> {
 }
 ```
 
-A model that is already in memory — a download, an archive entry, one embedded in
-your binary — loads without touching the filesystem: `NamModel::from_slice()` takes
-bytes and `from_json_str()` takes text. `NamModel::from_reader()` reads one from any
-`io::Read`.
+A model that is already in memory (a download, an archive entry, one embedded in your
+binary) loads without touching the filesystem: `NamModel::from_slice()` takes bytes,
+`from_json_str()` takes text, and `from_reader()` takes any `io::Read`.
 
-See [`examples/`](examples/) — `run_model.rs` checks that a file loads and produces
-sane output, `streaming.rs` is the full block-wise host loop.
+Two runnable examples live in [`examples/`](examples/):
 
-## What you need to know
+```bash
+cargo run --release --example run_model -- path/to/model.nam   # load it, run it, print stats
+cargo run --release --example streaming -- path/to/model.nam   # the full block-wise host loop
+```
+
+### Slimmable models
+
+An A2 `SlimmableContainer` holds several complete submodels of increasing size. One dial
+picks which of them runs, and turning it is safe on the audio thread:
+
+```rust,no_run
+use nam_rs::{Model, NamModel};
+
+fn main() -> Result<(), nam_rs::Error> {
+    let file = NamModel::from_file("slimmable.nam")?;
+    let mut model = Model::from_nam(&file)?;
+
+    // `None` for a file that is not a container.
+    if let Some(slim) = model.as_slimmable_mut() {
+        slim.set_slim_size(0.5); // 0.0 is the smallest submodel, 1.0 the largest
+    }
+    Ok(())
+}
+```
+
+## Integration notes
+
+**Mono, one per channel.** A `Model` takes mono in and gives mono out, and keeps its own
+state. For stereo, build one per channel. It is `Send + Sync`, so build it on a worker
+thread and move it to the audio thread.
 
 **Sample rate.** A `.nam` expects audio at the rate it was captured
 (`Model::expected_sample_rate()`, 48 kHz if the file omits it). `nam-rs` does not
-resample — feed it audio at that rate, or resample in your host first. A mismatch
-produces silently wrong output, because dilations and recurrence are defined in
-samples, not seconds.
+resample: feed it audio at that rate, or resample in your host first. A mismatch produces
+silently wrong output, because dilations and recurrence are defined in samples, not
+seconds.
 
-**Prewarm.** `Model::from_nam()` returns a model that is already settled against
-silence, and `Model::reset()` returns it to that state, so there is no startup
-transient and the output matches NAM Core from the first sample. A network that starts
-from zero-filled history is not at rest, which is why NAM Core prewarms too. `reset()`
-copies the settled state back rather than running the model again, so it allocates
-nothing and is safe on the audio thread. If you need the zero-filled starting state
-instead, which is what 0.4.1 and earlier gave you, use
-`Model::from_nam_without_prewarm()` and `Model::reset_without_prewarm()`.
+**Startup and reset.** `Model::from_nam()` returns a model already settled against
+silence, so there is no startup transient and the output matches NAM Core from the first
+sample. `Model::reset()` returns to that state without allocating. The
+[crate docs](https://docs.rs/nam-rs) cover opting out.
 
 **Levels.** `Model::loudness()`, `input_level_dbu()` and `output_level_dbu()` give the
-calibration numbers for gain-staging. `nam-rs` runs the forward pass only: the DC
-blocker and optional loudness normalization that the reference NAM plugin applies
-belong to your audio graph, not to the model.
+calibration numbers for gain-staging. `nam-rs` runs the forward pass only: the DC blocker
+and optional loudness normalization that the reference NAM plugin applies belong to your
+audio graph, not to the model.
 
-## Supported architectures
+**Metadata.** `NamModel::metadata_typed()` returns what a model browser shows: name,
+author, gear, tone type and date. `includes_cab()` says whether the capture already
+contains a speaker cabinet, and so whether an impulse response after it would be a second
+one.
 
-- **WaveNet** (A1 and A2 single models) — dilated-conv forward pass.
-- **LSTM** — recurrent forward pass.
-- **SlimmableContainer** (A2) — a set of complete standalone submodels with a
-  real-time-safe width dial as a CPU/quality trade-off.
+## Supported models
 
-The A2 feature set is covered, with a few exceptions — see the
-[crate docs](https://docs.rs/nam-rs) for what is and isn't supported, the selection
-semantics, and the `metadata` block a model browser needs.
+- **WaveNet**: the original A1 models, and single A2 models with the newer feature set
+  (FiLM, gating, bottleneck and grouped convolutions, conv heads).
+- **LSTM**.
+- **SlimmableContainer** (A2): the multi-size models described above.
+
+Not supported yet: the ConvNet, Linear and Sequential architectures, activations other
+than Tanh, ReLU, Sigmoid and LeakyReLU, and multi-channel input. A file that needs one of
+these fails at load with an `Error` that names it. The
+[crate docs](https://docs.rs/nam-rs) list exactly what is accepted and rejected, and
+[#33](https://github.com/OpenSauce/nam-rs/issues/33) tracks the remaining gap to NAM
+Core.
 
 ## Performance
 
 From `cargo bench`, standard-size fixture models, one core of an AMD Ryzen 7 5800X
 (x86-64 with AVX2), release + LTO:
 
-- WaveNet ≈0.9 µs/sample via `process_buffer` (≈23× real-time at 48 kHz) — around
-  16× faster than the per-sample path, so prefer whole blocks
-- LSTM ≈0.8 µs/sample (≈26× real-time). It is recurrent, so the block path is no
-  faster; `process_buffer` is a loop over `process_sample`
+- WaveNet: about 0.9 µs/sample through `process_buffer`, 23× real time at 48 kHz. That
+  is around 16× faster than the per-sample path, so prefer whole blocks.
+- LSTM: about 0.8 µs/sample, 26× real time. It is recurrent, so the block path is no
+  faster; `process_buffer` is a loop over `process_sample`.
 
-Numbers vary with CPU and model size — run `cargo bench` on your own target.
+Numbers vary with CPU and model size, so run `cargo bench` on your own target. The
+[crate docs](https://docs.rs/nam-rs) describe how the block path gets there.
 
-The block conv keeps one linear history row per input channel and computes four
-output channels by eight time steps at a time in registers, sixteen with AVX2 or on
-aarch64, so every tap is read straight out of the history. On an x86-64 CPU with
-AVX2 the conv tiles, the activations and the gating dispatch at run time to a build
-compiled for AVX2; every tile width and both builds produce the same bits. The LSTM
-stores its gate matrix transposed, so one input column updates all gates from a
-contiguous row.
+## Versioning
 
-Only the vectorized `tanh` and `sigmoid` change the result: by under `1e-6` on the
-fixture models driven at 0 dBFS, with the measured error against the reference
-unchanged.
+`nam-rs` is `0.x`: a breaking change bumps the minor version. Each release's notes are
+on the [releases page](https://github.com/OpenSauce/nam-rs/releases).
+
+## Used by
+
+- [rustortion](https://github.com/OpenSauce/rustortion), a low-latency guitar amp
+  simulator, runs its NAM stage on `nam-rs`.
+- [tone3000-rs](https://github.com/OpenSauce/tone3000-rs) is a Rust client for
+  [TONE3000](https://www.tone3000.com), a catalogue of `.nam` captures to download and
+  load here.
 
 ## Development
 
@@ -115,7 +157,8 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 Parity fixtures are committed under `tests/fixtures/`; regenerate them from Python NAM
-with `tests/fixtures/gen_fixtures.py` (see `tests/fixtures/README.md`).
+with `tests/fixtures/gen_fixtures.py` (see `tests/fixtures/README.md`). The project's
+vocabulary is in [`CONTEXT.md`](CONTEXT.md).
 
 ## Attribution & license
 
@@ -129,5 +172,4 @@ texts are reproduced in [`NOTICE`](NOTICE).
 | [NeuralAmpModelerCore](https://github.com/sdatkinson/NeuralAmpModelerCore) | Canonical C++ inference library | MIT |
 | [NeuralAudio](https://github.com/mikeoliphant/NeuralAudio) | High-performance C++ NAM runtime; primary porting reference | MIT |
 
-`.nam` model files are licensed separately by whoever captured them; `nam-rs` ships
-no model files.
+`.nam` files are licensed separately by whoever captured them; `nam-rs` ships none.

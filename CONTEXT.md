@@ -13,13 +13,18 @@ _Avoid_: Model file, profile, capture file
 
 **Engine**:
 The loaded, stateful thing that turns input samples into output samples. Constructed from a
-parsed file, allocates once, then runs on the audio thread. The type is currently named
-`Model`; a rename to `Engine` is agreed, since "model" already names the file.
+parsed file, allocates once, then runs on the audio thread. The type is still named `Model`
+until the agreed rename lands (#54), since "model" already names the file.
 _Avoid_: Runtime (collides with async runtimes), inference object
 
 **Architecture**:
 Which network the file declares — WaveNet, LSTM, or SlimmableContainer. Chosen by the
 trainer, read from the file, never selected by the caller.
+
+**A1, A2**:
+NAM's first and second generation of trained network. A1 is the original WaveNet; an A2
+file is either a single WaveNet using the newer feature set or a SlimmableContainer. A
+generation label, not an Architecture.
 
 **Submodel**:
 One complete, standalone engine inside a SlimmableContainer. A container's submodels may
@@ -31,13 +36,25 @@ The width dial on a SlimmableContainer — which submodel is active, as a CPU/qu
 trade-off. The available settings are its breakpoints.
 _Avoid_: Quality, level, tier
 
+**Breakpoint**:
+A slim size at which the active submodel changes. A container of _n_ submodels has _n_ − 1.
+
+**Layer array**:
+A run of dilated WaveNet layers sharing one channel count and kernel size. A WaveNet is one
+or more layer arrays in series.
+
+**Head**:
+Overloaded in NAM, so always qualified. A _per-array head_ projects the output a layer
+array has accumulated from its layers. A _post-stack head_ is an optional chain of
+convolutions after the last layer array. `head_scale` is the output gain, not a head.
+
 ## Correctness
 
 **Parity**:
-Numeric agreement with the reference implementations for the same file and input: an
-error-to-signal ratio of at most `1e-10`, and no sample off by more than `1e-4` (times the
-reference's peak where that is above 1). This is the sense used in the design contract and
-in the parity tests. Unqualified "parity" always means this.
+Numeric agreement with the reference implementations for the same file and input, from the
+first sample: a bound on the error-to-signal ratio and a bound on any one sample. The crate
+doc's design contract states the two bounds, and it is the only place that does.
+Unqualified "parity" always means this.
 
 **Feature coverage**:
 How much of NAM Core's feature surface this crate implements. Distinct from Parity — a
@@ -45,10 +62,22 @@ model can be numerically exact on the features it does support while lacking oth
 entirely. Use this term for gap-against-NAM-Core work, never "parity".
 _Avoid_: Feature parity
 
+**NAM Core**:
+NeuralAmpModelerCore, the canonical C++ inference library. Two words in prose.
+_Avoid_: NAMCore, outside identifiers and file names
+
 **Oracle**:
 A reference implementation run to produce known-good output for a given file and input —
-canonical Python NAM, or the vendored NAM Core. Fixtures come from an oracle; expected
-values are never hand-authored.
+canonical Python NAM, or the vendored NAM Core. Where the two disagree, Python NAM wins.
+Expected values are never hand-authored.
+
+**Fixture**:
+A committed test case: a `.nam` file, an input, and an oracle's output for it. Fixtures are
+synthetic or taken from NAM Core's MIT-licensed examples.
+
+**Capture**:
+A `.nam` file trained from real gear. Captures carry their author's licence, so the ones
+the measurements use stay local and uncommitted.
 
 ## Signal
 
@@ -60,12 +89,16 @@ kernel sizes; an LSTM's is `0`.
 The startup transient while an engine's state fills from nothing. A property of the engine's
 history, not of the audio.
 
+**Settled**:
+At rest: the state an engine reaches once silence has run through it for long enough that
+more silence changes nothing. Not the same as zero-filled, because biases keep a silent
+network's state away from zero.
+
 **Prewarm**:
-Deliberately settling an engine against silence before real audio, so the first block is
-clean. Distinct from Warmup, which is the transient that prewarming removes. An engine is
-prewarmed at load (`Model::from_nam`) and returns to that settled state on `Model::reset`, as
-in NAM Core; the `_without_prewarm` variants opt out. Its length (`Model::prewarm_samples`) is
-the Receptive field for a WaveNet and half a second for an LSTM.
+Running silence through an engine before real audio so that it starts Settled and the first
+block is clean. Distinct from Warmup, which is the transient that prewarming removes. Done
+at load and restored by a reset, as in NAM Core. Its length is the Receptive field for a
+WaveNet and half a second for an LSTM.
 
 **Conditioning**:
 The side-chain signal fed to a WaveNet's layer arrays alongside the audio. Usually the input

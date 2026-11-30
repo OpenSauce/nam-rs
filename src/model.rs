@@ -679,6 +679,19 @@ impl NamModel {
         self.sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE)
     }
 
+    /// The sample rate the file states, or `None` where NAM Core takes the rate as
+    /// unknown: the file states no `sample_rate`, or states `-1`, which is the value
+    /// NAM Core holds for a rate it does not know.
+    ///
+    /// The load checks that compare a nested model's rate with that of the model
+    /// around it read this and not [`Self::expected_sample_rate`]. NAM Core compares
+    /// what the files state, and the 48 kHz assumed there would turn an unknown rate
+    /// into one that agrees with 48 kHz and disagrees with every other.
+    pub(crate) fn known_sample_rate(&self) -> Option<f64> {
+        const UNKNOWN: f64 = -1.0;
+        self.sample_rate.filter(|&rate| rate != UNKNOWN)
+    }
+
     /// The file's descriptive [`Metadata`] — name, gear, tone, trainer, date, loudness
     /// and calibration levels — parsed from the raw `metadata` block in one shot.
     ///
@@ -897,7 +910,9 @@ pub struct WaveNetConfig {
     pub head_scale: f32,
     /// Input channels (default 1).
     pub in_channels: usize,
-    /// Optional nested conditioning DSP.
+    /// Optional nested conditioning DSP. It parses with whatever `sample_rate` it
+    /// states, and building a model then refuses one that is not at this WaveNet's
+    /// rate: see "Sample rate" in the crate-level docs.
     pub condition_dsp: Option<Box<NamModel>>,
 }
 

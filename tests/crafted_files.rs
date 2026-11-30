@@ -728,36 +728,299 @@ fn container_thresholds_must_ascend_and_reach_one() {
     }
 }
 
+// --- Sample rates of nested models ---
+//
+// NAM Core v0.6.0 holds a nested model to the sample rate of the model around it,
+// by one rule for a container's submodel and a stricter one for a WaveNet's
+// `condition_dsp`. The verdicts in the tables below are NAM Core's own, not a
+// reading of its source: `nam_core_gives_the_same_verdict_on_every_nested_sample_rate`
+// loads each file with the oracle.
+
+/// In the tables, a model whose file has no `sample_rate` key.
+const NONE: &str = "none";
+
+/// Make `model`, a file or a model nested in one, state `rate`: a number as the
+/// JSON would hold it, or [`NONE`] for no `sample_rate` key at all.
+fn set_rate(model: &mut Value, rate: &str) {
+    if rate == NONE {
+        model.as_object_mut().unwrap().remove("sample_rate");
+    } else {
+        model["sample_rate"] = serde_json::from_str(rate).expect("a rate is a JSON number");
+    }
+}
+
+/// (the container's rate, one submodel's, whether NAM Core loads the file).
+///
+/// NAM Core: "submodel sample rate mismatch". A rate that a file does not state is
+/// unknown and matches anything, on either side. So does a `-1`, which is what NAM
+/// Core holds for unknown.
+const CONTAINER_RATES: &[(&str, &str, bool)] = &[
+    ("48000", "48000", true),
+    ("48000", "44100", false),
+    ("48000", NONE, true),
+    (NONE, "44100", true),
+    (NONE, NONE, true),
+    ("-1", "44100", true),
+    ("48000", "-1", true),
+];
+
+/// `slimmable_container.nam`, whose submodels all state 48 kHz, with other rates on
+/// the container and on its WaveNet submodel.
+fn container_at(container: &str, submodel: &str) -> Value {
+    let mut file = fixture("slimmable_container.nam");
+    set_rate(&mut file, container);
+    set_rate(&mut file["config"]["submodels"][1]["model"], submodel);
+    file
+}
+
 #[test]
 fn container_submodels_must_share_the_container_sample_rate() {
-    // NAM Core: "submodel sample rate mismatch". A rate that a file does not state
-    // is unknown and matches anything, on either side.
-    let with_rates = |container: Value, submodel: Value| {
-        fn set_rate(target: &mut Value, rate: Value) {
-            match rate {
-                Value::Null => {
-                    target.as_object_mut().unwrap().remove("sample_rate");
-                }
-                rate => target["sample_rate"] = rate,
+    for &(container, submodel, loads) in CONTAINER_RATES {
+        let what = format!("container {container}, submodel {submodel}");
+        let model = parse(&container_at(container, submodel));
+        if loads {
+            Model::from_nam(&model).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        } else {
+            assert_unsupported(&model, &what);
+        }
+    }
+}
+
+/// The fixtures with a `condition_dsp` that load: one for each architecture it can
+/// be, and one whose `condition_dsp` has several output channels. Each states
+/// 48 kHz twice.
+const CONDITION_DSP_FIXTURES: &[&str] = &[
+    "condition_dsp_linear.nam",
+    "condition_dsp_lstm.nam",
+    "condition_dsp_mono.nam",
+    "wavenet_condition_dsp.nam",
+];
+
+/// (the WaveNet's rate, its `condition_dsp`'s, whether NAM Core loads the file).
+///
+/// NAM Core: "Condition DSP expected sample rate (..) doesn't match WaveNet expected
+/// sample rate". Unlike a container's, this rule has no exception for a rate that a
+/// file does not state: unknown matches only unknown, so the two models state the
+/// same rate or neither states one.
+const CONDITION_DSP_RATES: &[(&str, &str, bool)] = &[
+    ("48000", "48000", true),
+    ("44100", "44100", true),
+    ("48000", "48000.0", true),
+    (NONE, NONE, true),
+    ("48000", "44100", false),
+    ("44100", "48000", false),
+    // Stated on one side only. The 48 kHz that `expected_sample_rate` assumes for a
+    // file that states none would make the first two of these a match.
+    ("48000", NONE, false),
+    (NONE, "48000", false),
+    (NONE, "44100", false),
+    // `-1` is what NAM Core holds for unknown, so a file that states it has stated
+    // nothing.
+    ("-1", NONE, true),
+    (NONE, "-1", true),
+    ("-1", "48000", false),
+];
+
+/// The fixture `name` with other rates on the WaveNet and on its `condition_dsp`.
+fn condition_dsp_at(name: &str, wavenet: &str, condition_dsp: &str) -> Value {
+    let mut file = fixture(name);
+    set_rate(&mut file, wavenet);
+    set_rate(&mut file["config"]["condition_dsp"], condition_dsp);
+    file
+}
+
+#[test]
+fn a_condition_dsp_must_be_at_its_wavenets_sample_rate() {
+    for name in CONDITION_DSP_FIXTURES {
+        for &(wavenet, condition_dsp, loads) in CONDITION_DSP_RATES {
+            let what = format!("{name}: WaveNet {wavenet}, condition_dsp {condition_dsp}");
+            let model = parse(&condition_dsp_at(name, wavenet, condition_dsp));
+            if loads {
+                loads_and_runs(&model, &what);
+                WaveNet::new(&model).unwrap_or_else(|e| panic!("{what}: WaveNet::new: {e:?}"));
+            } else {
+                assert_unsupported(&model, &what);
+                assert!(
+                    matches!(WaveNet::new(&model), Err(Error::UnsupportedFeature(_))),
+                    "{what}: WaveNet::new"
+                );
             }
         }
-        let mut file = fixture("slimmable_container.nam");
-        set_rate(&mut file, container);
-        set_rate(&mut file["config"]["submodels"][1]["model"], submodel);
-        parse(&file)
-    };
-    assert_unsupported(
-        &with_rates(json!(48000), json!(44100)),
-        "a 44.1 kHz submodel in a 48 kHz container",
-    );
-    for (container, submodel) in [
-        (json!(48000), json!(48000)),
-        (json!(48000), Value::Null),
-        (Value::Null, json!(44100)),
-    ] {
-        Model::from_nam(&with_rates(container.clone(), submodel.clone()))
-            .unwrap_or_else(|e| panic!("container {container}, submodel {submodel}: {e:?}"));
     }
+}
+
+#[test]
+fn the_error_for_a_condition_dsp_at_another_sample_rate_names_both_rates() {
+    // The two files of issue #88, and the same two with the rate left out of the
+    // nested model.
+    for name in ["condition_dsp_linear.nam", "wavenet_condition_dsp.nam"] {
+        for (condition_dsp, in_words) in [("44100", "44100 Hz"), (NONE, "unknown")] {
+            let model = parse(&condition_dsp_at(name, "48000", condition_dsp));
+            let Err(Error::UnsupportedFeature(why)) = Model::from_nam(&model) else {
+                panic!("{name}: a condition_dsp at {condition_dsp} under 48000 loaded");
+            };
+            assert!(
+                why.contains("condition_dsp") && why.contains(in_words) && why.contains("48000 Hz"),
+                "{name}, condition_dsp {condition_dsp}: {why}"
+            );
+        }
+    }
+}
+
+/// (the outer WaveNet's rate, its `condition_dsp`'s, the rate of that WaveNet's own
+/// `condition_dsp`, whether NAM Core loads the file).
+///
+/// Each `condition_dsp` is held to the WaveNet directly above it, so all three state
+/// the same rate or none of them states one.
+const TWO_DEEP_RATES: &[(&str, &str, &str, bool)] = &[
+    ("48000", "48000", "48000", true),
+    (NONE, NONE, NONE, true),
+    ("48000", "48000", "44100", false),
+    ("48000", "44100", "44100", false),
+    ("48000", "44100", "48000", false),
+    ("48000", "48000", NONE, false),
+    ("48000", NONE, NONE, false),
+    ("48000", NONE, "48000", false),
+    (NONE, NONE, "48000", false),
+    (NONE, "48000", "48000", false),
+];
+
+/// A `condition_dsp` two levels down. `condition_dsp_mono.nam` takes a one-channel
+/// `condition_dsp` and is one channel wide itself, so the whole file can stand where
+/// its own `condition_dsp` does.
+fn two_deep_at(outer: &str, middle: &str, innermost: &str) -> Value {
+    let mut file = fixture("condition_dsp_mono.nam");
+    set_rate(&mut file, outer);
+    file["config"]["condition_dsp"] = condition_dsp_at("condition_dsp_mono.nam", middle, innermost);
+    file
+}
+
+#[test]
+fn a_condition_dsp_two_levels_down_is_held_to_the_wavenet_above_it() {
+    for &(outer, middle, innermost, loads) in TWO_DEEP_RATES {
+        let what =
+            format!("WaveNet {outer}, condition_dsp {middle}, its condition_dsp {innermost}");
+        let model = parse(&two_deep_at(outer, middle, innermost));
+        if loads {
+            loads_and_runs(&model, &what);
+        } else {
+            assert_unsupported(&model, &what);
+        }
+    }
+}
+
+/// (the container's rate, its WaveNet submodel's, the rate of that WaveNet's
+/// `condition_dsp`, whether NAM Core loads the file).
+///
+/// The `condition_dsp` is held to the submodel and never to the container, and the
+/// two rules differ. A submodel that states no rate goes with a container at any
+/// rate, but its `condition_dsp` must then state none either: the fourth row is
+/// refused though no two rates in the file differ.
+const SUBMODEL_RATES: &[(&str, &str, &str, bool)] = &[
+    ("48000", "48000", "48000", true),
+    ("48000", NONE, NONE, true),
+    (NONE, "48000", "48000", true),
+    ("48000", NONE, "48000", false),
+    ("48000", "48000", NONE, false),
+    ("48000", "48000", "44100", false),
+    (NONE, "48000", "44100", false),
+    (NONE, NONE, NONE, true),
+    (NONE, NONE, "48000", false),
+    // The submodel and its `condition_dsp` agree, and the container decides.
+    ("48000", "44100", "44100", false),
+    (NONE, "44100", "44100", true),
+];
+
+/// A container whose one submodel is `condition_dsp_mono.nam`.
+fn submodel_at(container: &str, wavenet: &str, condition_dsp: &str) -> Value {
+    let submodel = condition_dsp_at("condition_dsp_mono.nam", wavenet, condition_dsp);
+    let mut file = json!({
+        "version": "0.7.0",
+        "architecture": "SlimmableContainer",
+        "config": { "submodels": [{ "max_value": 1.0, "model": submodel }] },
+        "weights": []
+    });
+    set_rate(&mut file, container);
+    file
+}
+
+#[test]
+fn a_submodels_condition_dsp_is_held_to_the_submodel_not_to_the_container() {
+    for &(container, wavenet, condition_dsp, loads) in SUBMODEL_RATES {
+        let what =
+            format!("container {container}, submodel {wavenet}, its condition_dsp {condition_dsp}");
+        let model = parse(&submodel_at(container, wavenet, condition_dsp));
+        if loads {
+            loads_and_runs(&model, &what);
+        } else {
+            assert_unsupported(&model, &what);
+        }
+    }
+}
+
+/// Why the NAM Core oracle refuses `file`, `Ok` when it loads it, or `None` when the
+/// oracle is not built.
+fn nam_core_verdict(label: &str, file: &Value) -> Option<Result<(), String>> {
+    let oracle = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oracle/build/oracle");
+    if !oracle.exists() {
+        return None;
+    }
+    // Tests run in parallel and share the directory, so the name is this caller's own.
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("nam_core_rate_{label}.nam"));
+    std::fs::write(&path, file.to_string()).expect("write scratch file");
+    let output = std::process::Command::new(&oracle)
+        .arg("--prewarm-samples")
+        .arg(&path)
+        .output()
+        .expect("run the oracle");
+    Some(if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+    })
+}
+
+/// The tables above against the live NAM Core oracle, so they are its verdicts and
+/// not a reading of its source. Every row goes through NAM Core, and when it refuses
+/// one it has to be for the sample rate. Run it after moving the NAM Core submodule.
+/// Skips when the oracle binary is not built, as in CI.
+#[test]
+fn nam_core_gives_the_same_verdict_on_every_nested_sample_rate() {
+    let mut cases: Vec<(String, Value, bool)> = Vec::new();
+    for &(container, submodel, loads) in CONTAINER_RATES {
+        let what = format!("container {container}, submodel {submodel}");
+        cases.push((what, container_at(container, submodel), loads));
+    }
+    for name in CONDITION_DSP_FIXTURES {
+        for &(wavenet, condition_dsp, loads) in CONDITION_DSP_RATES {
+            let what = format!("{name}: WaveNet {wavenet}, condition_dsp {condition_dsp}");
+            cases.push((what, condition_dsp_at(name, wavenet, condition_dsp), loads));
+        }
+    }
+    for &(outer, middle, innermost, loads) in TWO_DEEP_RATES {
+        let what = format!("two deep: {outer}, {middle}, {innermost}");
+        cases.push((what, two_deep_at(outer, middle, innermost), loads));
+    }
+    for &(container, wavenet, condition_dsp, loads) in SUBMODEL_RATES {
+        let what = format!("in a container: {container}, {wavenet}, {condition_dsp}");
+        cases.push((what, submodel_at(container, wavenet, condition_dsp), loads));
+    }
+
+    for (i, (what, file, expect_loads)) in cases.iter().enumerate() {
+        let Some(verdict) = nam_core_verdict(&i.to_string(), file) else {
+            eprintln!("skip: oracle binary not built");
+            return;
+        };
+        match (&verdict, expect_loads) {
+            (Ok(()), true) => {}
+            (Err(why), false) => assert!(
+                why.contains("sample rate"),
+                "{what}: NAM Core refused the file for another reason: {why}"
+            ),
+            _ => panic!("NAM Core on {what}: expected loads = {expect_loads}, got {verdict:?}"),
+        }
+    }
+    eprintln!("NAM Core agreed on {} sample rate verdicts", cases.len());
 }
 
 #[test]

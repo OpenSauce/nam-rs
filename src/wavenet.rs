@@ -159,10 +159,12 @@ impl WaveNet {
     /// Build a runnable model from a parsed `.nam` file.
     ///
     /// All allocation happens here. Fails if the architecture is unsupported, an
-    /// activation is unknown, the layer-arrays do not fit together, or the flat
-    /// weight blob does not match the config. Fails with [`Error::ConfigTooLarge`],
-    /// without building the model, if the prewarm length or the convolution history
-    /// the config asks for is implausibly large; that error lists the ceilings.
+    /// activation is unknown, the layer-arrays do not fit together, a `condition_dsp`
+    /// is at another sample rate than the WaveNet (see "Sample rate" in the
+    /// crate-level docs), or the flat weight blob does not match the config. Fails
+    /// with [`Error::ConfigTooLarge`], without building the model, if the prewarm
+    /// length or the convolution history the config asks for is implausibly large;
+    /// that error lists the ceilings.
     ///
     /// This is the raw constructor: the model starts from zero-filled history and is
     /// **not** prewarmed, so its first [`receptive_field`](Self::receptive_field)
@@ -199,6 +201,7 @@ impl WaveNet {
 
         check_unsupported_features(cfg)?;
         check_wiring(cfg)?;
+        check_condition_dsp_sample_rate(model, cfg)?;
 
         // Bound the sizes the weight count cannot, before this model allocates
         // anything: a dilation costs no weights, so `expected_weight_count` lets any
@@ -823,6 +826,42 @@ fn check_wiring(cfg: &WaveNetConfig) -> Result<(), Error> {
             }
         }
         fed = la.channels;
+    }
+    Ok(())
+}
+
+/// Refuse a WaveNet whose `condition_dsp` is at another sample rate, with
+/// [`Error::UnsupportedFeature`]. NAM Core refuses it as it parses the WaveNet's
+/// config ("Condition DSP expected sample rate (..) doesn't match WaveNet expected
+/// sample rate"). The nested model runs on the same audio as the WaveNet, so at
+/// another rate it is a different filter, and nothing downstream would say so.
+///
+/// The two must state the same rate, or neither may state one. NAM Core compares
+/// the two rates as they are, with unknown as a value of its own, so a rate stated
+/// on one side only is a mismatch. That is stricter than its rule for a container's
+/// submodel, where unknown matches anything. It also means the 48 kHz that
+/// [`NamModel::expected_sample_rate`] assumes cannot stand in for a rate the file
+/// leaves out: a `condition_dsp` that states 48 kHz under a WaveNet that states
+/// nothing is refused, as NAM Core refuses it.
+///
+/// Config arithmetic only, so it runs before the nested model is built. Each
+/// `condition_dsp` is held to the WaveNet directly above it, and a WaveNet that is a
+/// container's submodel to that container by the container's own check.
+fn check_condition_dsp_sample_rate(model: &NamModel, cfg: &WaveNetConfig) -> Result<(), Error> {
+    let Some(nested) = &cfg.condition_dsp else {
+        return Ok(());
+    };
+    let (rate, nested_rate) = (model.known_sample_rate(), nested.known_sample_rate());
+    if nested_rate != rate {
+        let in_words = |rate: Option<f64>| match rate {
+            Some(hz) => format!("{hz} Hz"),
+            None => "unknown".to_owned(),
+        };
+        return Err(Error::UnsupportedFeature(format!(
+            "condition_dsp has a different sample rate ({}) from its WaveNet ({})",
+            in_words(nested_rate),
+            in_words(rate)
+        )));
     }
     Ok(())
 }
@@ -2239,6 +2278,8 @@ mod tests {
         // samples at 48 kHz. The outer WaveNet's prewarm starts from there.
         let with_lstm = |dilation: usize| {
             let mut outer = two_taps(dilation);
+            // The two state the same rate, or the file is refused for that.
+            outer["sample_rate"] = serde_json::json!(48000);
             outer["config"]["condition_dsp"] = serde_json::json!({
                 "version": "0.5.4", "architecture": "LSTM", "sample_rate": 48000,
                 "config": {"input_size": 1, "hidden_size": 1, "num_layers": 1},

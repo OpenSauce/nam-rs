@@ -31,7 +31,7 @@ real-time audio graph.
 cargo add nam-rs
 ```
 
-MSRV: Rust 1.71.
+MSRV: Rust 1.77.
 
 This README tracks `main`, which can be ahead of the latest release.
 [docs.rs](https://docs.rs/nam-rs) always matches the published crate.

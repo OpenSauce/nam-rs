@@ -1695,12 +1695,11 @@ mod tests {
     /// A structurally valid config whose dimensions overflow `usize` must return
     /// `ConfigTooLarge`, not panic (debug) or wrap to a wrong count (release).
     ///
-    /// The planted `2^32` does not fit a 32-bit `usize`; there the parser refuses it
-    /// first, so the test is for 64-bit targets only.
-    #[cfg(target_pointer_width = "64")]
+    /// The planted `2^32 - 1` still parses into a 32-bit `usize`, so the test holds
+    /// on every target: the weight count overflows on 32-bit and 64-bit alike.
     #[test]
     fn absurd_dimensions_error_instead_of_overflowing() {
-        let json = TINY.replace("\"channels\": 1", "\"channels\": 4294967296");
+        let json = TINY.replace("\"channels\": 1", "\"channels\": 4294967295");
         let model = NamModel::from_json_str(&json).unwrap();
         assert!(matches!(WaveNet::new(&model), Err(Error::ConfigTooLarge)));
     }

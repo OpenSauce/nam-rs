@@ -40,6 +40,8 @@ pub enum Error {
     /// The flat `weights` array did not contain the number of values the
     /// `config` implies (corrupt file, or a config/weights mismatch).
     #[error("weight count mismatch: config implies {expected} weights, file has {found}")]
+    // Deliberately not `#[non_exhaustive]`, unlike the rest of the parsed surface:
+    // the two counts are the whole error, so a pattern on it need not end in `..`.
     WeightCountMismatch {
         /// Number of weights the `config` implies the file must contain.
         expected: usize,

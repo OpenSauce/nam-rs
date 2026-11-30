@@ -83,11 +83,12 @@ pub const DEFAULT_SAMPLE_RATE: f64 = 48_000.0;
 /// A parsed `.nam` model file.
 ///
 /// This is the *file representation* — the raw config + flat weight blob. To run
-/// inference, build a [`crate::WaveNet`] from it.
+/// inference, build a [`crate::Model`] from it with
+/// [`Model::from_nam`](crate::Model::from_nam).
 ///
 /// `#[non_exhaustive]` so a new field doesn't break downstream code: get one from a
 /// loader such as [`NamModel::from_file`], not from a struct literal, and end a
-/// pattern on it in `..`. The same holds for every config type it contains.
+/// pattern on it in `..`. The same holds for every config struct it contains.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NamModel {

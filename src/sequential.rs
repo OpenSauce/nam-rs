@@ -58,9 +58,10 @@ const MAX_SETTLE_SAMPLES: usize = 1 << 20;
 /// - **Every child's `version` is held to the supported range**
 ///   ([`Error::UnsupportedVersion`], from the loader).
 /// - **A child that is not a complete model is not read** ([`Error::Json`], from the
-///   loader). That includes the layout older trainers wrote, bare child configs with
-///   every child's weights concatenated at the top level, which NAM Core does not
-///   read either.
+///   loader). That includes the layout Python trainer releases up to 0.13.0
+///   export, bare child configs with every child's weights concatenated at the top
+///   level, which NAM Core does not read either. The trainer's `main` branch
+///   writes complete children.
 ///
 /// A child this crate cannot build fails the whole file with that child's own
 /// error. NAM Core also requires each child to take as many channels as the one
@@ -140,7 +141,7 @@ impl Sequential {
         };
 
         // The wrapper has no parameters. Weights at the top level are what the
-        // older layout carried, and nothing here would read them.
+        // bare-config layout carried, and nothing here would read them.
         if !model.weights.is_empty() {
             return Err(Error::WeightCountMismatch {
                 expected: 0,

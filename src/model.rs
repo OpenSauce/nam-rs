@@ -190,10 +190,11 @@ pub struct SlimmableConfig {
 ///
 /// Every child is a whole `.nam` file in its own right, with its own version,
 /// architecture, config and weights, and may be of any architecture, another
-/// Sequential included. Files from trainers older than NAM Core's support for the
-/// architecture hold bare child configs instead, with every child's weights
-/// concatenated at the top level. NAM Core does not read that layout and neither
-/// does this crate: such a file fails to parse.
+/// Sequential included. Python trainer releases up to and including 0.13.0, the
+/// latest at the time of writing, export bare child configs instead, with every
+/// child's weights concatenated at the top level. NAM Core does not read that
+/// layout and neither does this crate: such a file fails to parse. The trainer's
+/// `main` branch writes the complete-child layout.
 ///
 /// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
 /// from a parsed [`NamModel`], not from a struct literal.
@@ -229,9 +230,9 @@ impl<'de> Deserialize<'de> for SequentialConfig {
                 if !REQUIRED.iter().all(|key| child.get(key).is_some()) {
                     return Err(de::Error::custom(format!(
                         "Sequential child {i} is not a complete model with version, \
-                         architecture, config and weights (the older layout of bare \
-                         child configs and concatenated top-level weights is not \
-                         supported)"
+                         architecture, config and weights (the layout of bare child \
+                         configs and concatenated top-level weights, which Python \
+                         trainer releases up to 0.13.0 export, is not supported)"
                     )));
                 }
                 serde_json::from_value(child).map_err(de::Error::custom)

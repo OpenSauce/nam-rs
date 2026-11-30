@@ -49,8 +49,20 @@
 //!
 //! - **WaveNet** — a dilated-convolution stack.
 //! - **LSTM** — recurrent, evaluated one sample at a time.
+//! - **Linear** — an impulse response, convolved directly with the input.
 //! - **SlimmableContainer** — a multiplexer over complete standalone submodels, each
 //!   itself a full model.
+//!
+//! NAM Core's other two architectures, ConvNet and Sequential, are not implemented:
+//! a file that declares one fails at load with [`Error::UnsupportedArchitecture`].
+//!
+//! A Linear model runs with one input and one output channel, at the file's own
+//! sample rate. NAM Core goes further in four ways that this crate does not: it
+//! runs multi-channel shapes (refused here with [`Error::UnsupportedFeature`]), it
+//! resamples the response when run at another rate, it switches to an FFT
+//! convolution for long responses, and it can load a response from a `.wav`.
+//! [`Linear`] has the details, and the order the file stores the taps in. A Linear
+//! can also be a container's submodel or a WaveNet's `condition_dsp`.
 //!
 //! A `SlimmableContainer` carries a width dial as a CPU/quality trade-off. Each
 //! submodel keeps its own state, so switching mid-stream leaves the newly-selected
@@ -126,12 +138,16 @@
 //! refused here all the same, because a zero width leaves a size in the file that
 //! nothing bounds, and their output is silence or a constant: an LSTM with
 //! `hidden_size` 0, an active `head1x1` with no output channels, and a post-stack head
-//! of two or more convolutions with no hidden channels.
+//! of two or more convolutions with no hidden channels. A fourth is a Linear with a
+//! `receptive_field` of 0, whose output is only its bias.
 //!
 //! So is a file that describes a model far larger than any real one. A WaveNet whose
 //! dilations add up to an enormous receptive field, for instance, fails with
 //! [`Error::ConfigTooLarge`] and is never built, where it would otherwise exhaust
-//! memory or spend minutes prewarming. The ceilings are listed on that error.
+//! memory or spend minutes prewarming. The ceilings are listed on that error. (A
+//! Linear's response has none of its own. Every tap of it is a weight in the file,
+//! so a `receptive_field` the weights do not back is an
+//! [`Error::WeightCountMismatch`], found before anything is allocated.)
 //!
 //! ## Prewarm and state
 //!
@@ -147,7 +163,9 @@
 //! [`Model::receptive_field`] samples of it for a WaveNet, and up to about half a
 //! second for an LSTM whose stored initial state is not already settled. Prewarming
 //! runs [`Model::prewarm_samples`] samples of silence through the model first (the
-//! receptive field for a WaveNet, half a second of audio for an LSTM).
+//! receptive field for a WaveNet, half a second of audio for an LSTM). A Linear is the
+//! exception: silence leaves its zero-filled history as it is, so it starts settled
+//! and its prewarm length is `0`, as in NAM Core.
 //!
 //! That pass happens once, inside `from_nam`, off the audio thread. The settled state
 //! is kept, so `reset` copies it back instead of running the model again: it
@@ -166,7 +184,8 @@
 //! The lower-level [`WaveNet::new`] and [`Lstm::new`] are raw constructors and do not
 //! prewarm, as in NAM Core, where the factory settles a model and the constructors do
 //! not. Their own `prewarm()` settles them, and their `reset()` returns to the raw
-//! starting state.
+//! starting state. [`Linear::new`] is a raw constructor too, with nothing to prewarm:
+//! it returns the same model `from_nam` does.
 //!
 //! ## Sample rate
 //!
@@ -174,7 +193,8 @@
 //! when the file does not say). `nam-rs` does *not* resample — feed the model audio at
 //! that rate, or resample in your host first. A mismatched rate produces silently
 //! wrong output, because the model's dilations and recurrence are defined in samples,
-//! not in seconds.
+//! not in seconds. A Linear is no exception: NAM Core resamples an impulse response
+//! to the rate it is run at, and `nam-rs` runs the taps as the file stores them.
 //!
 //! ## Processing boundary
 //!
@@ -248,6 +268,12 @@
 //! block path is many times faster; the [README] has measured figures. An LSTM is
 //! recurrent, so its block path is a loop over the per-sample one and no faster.
 //!
+//! A Linear is convolved directly, in both paths: one multiply and one add per tap
+//! for every sample, vectorized, so the cost grows with the length of the response.
+//! That suits the responses a `.nam` usually carries, a cabinet for instance. A very
+//! long one, a reverb of several seconds, is where NAM Core's FFT convolution is
+//! faster and this crate has no counterpart.
+//!
 //! The block conv keeps one linear history row per input channel and computes four
 //! output channels by eight time steps at a time in registers, sixteen with AVX2 or on
 //! aarch64, so every tap is read straight out of the history. On an x86-64 CPU with
@@ -278,6 +304,7 @@
 //! [NeuralAudio]: https://github.com/mikeoliphant/NeuralAudio
 
 mod error;
+mod linear;
 mod lstm;
 mod model;
 mod model_runtime;
@@ -285,11 +312,12 @@ mod reader;
 mod wavenet;
 
 pub use error::Error;
+pub use linear::Linear;
 pub use lstm::Lstm;
 pub use model::{
     ActivationSpec, Date, FilmConfig, GatingMode, Head1x1Config, Layer1x1Config, LayerArrayConfig,
-    LstmConfig, Metadata, ModelConfig, NamModel, PostStackHeadConfig, SlimmableConfig,
-    SlimmableSubmodel, WaveNetConfig, DEFAULT_SAMPLE_RATE,
+    LinearConfig, LstmConfig, Metadata, ModelConfig, NamModel, PostStackHeadConfig,
+    SlimmableConfig, SlimmableSubmodel, WaveNetConfig, DEFAULT_SAMPLE_RATE,
 };
 pub use model_runtime::{Model, Slimmable};
 pub use wavenet::WaveNet;

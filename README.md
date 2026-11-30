@@ -132,9 +132,11 @@ one.
 - **WaveNet**: the original A1 models, and single A2 models with the newer feature set
   (FiLM, gating, bottleneck and grouped convolutions, conv heads).
 - **LSTM**.
+- **Linear**: an impulse response as a model. Mono, convolved directly, at the file's
+  own sample rate.
 - **SlimmableContainer** (A2): the multi-size models described above.
 
-Not supported yet: the ConvNet, Linear and Sequential architectures, activations other
+Not supported yet: the ConvNet and Sequential architectures, activations other
 than Tanh, ReLU, Sigmoid and LeakyReLU, and multi-channel input. A file that needs one of
 these fails at load with an `Error` that names it. The
 [crate docs](https://docs.rs/nam-rs) list exactly what is accepted and rejected, and

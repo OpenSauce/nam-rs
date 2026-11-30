@@ -413,6 +413,61 @@ fn parses_lstm_config() {
     assert_eq!(m.expected_sample_rate(), 44100.0);
 }
 
+/// A Linear file as the Python trainer exports it: `receptive_field` and `bias`,
+/// with the taps and then the bias in `weights`.
+const MINIMAL_LINEAR: &str = r#"{
+    "version": "0.5.4",
+    "architecture": "Linear",
+    "config": { "receptive_field": 4, "bias": true },
+    "weights": [1.0, 2.0, 3.0, 4.0, 0.5],
+    "sample_rate": 44100
+}"#;
+
+#[test]
+fn parses_linear_config() {
+    let m = NamModel::from_json_str(MINIMAL_LINEAR).expect("parse Linear");
+    assert_eq!(m.architecture, "Linear");
+    match &m.config {
+        ModelConfig::Linear(c) => {
+            assert_eq!(c.receptive_field, 4);
+            assert!(c.bias);
+            // Left out of the file, the channel counts are 1, as in NAM Core.
+            assert_eq!((c.in_channels, c.out_channels), (1, 1));
+        }
+        other => panic!("expected Linear config, got {other:?}"),
+    }
+    assert_eq!(m.weights.len(), 5);
+    assert_eq!(m.expected_sample_rate(), 44100.0);
+}
+
+#[test]
+fn linear_channel_counts_and_unknown_keys_parse() {
+    // NAM Core v0.6.0 reads `in_channels` and `out_channels`, and an `implementation`
+    // hint that picks its convolution. The counts are kept for `Linear::new` to
+    // judge; the hint is not modelled and must not get in the way.
+    let json = MINIMAL_LINEAR.replace(
+        r#""bias": true"#,
+        r#""bias": true, "in_channels": 1, "out_channels": 2, "implementation": "fft""#,
+    );
+    let m = NamModel::from_json_str(&json).expect("parse Linear");
+    match &m.config {
+        ModelConfig::Linear(c) => assert_eq!((c.in_channels, c.out_channels), (1, 2)),
+        other => panic!("expected Linear config, got {other:?}"),
+    }
+}
+
+#[test]
+fn linear_config_missing_a_required_key_is_a_json_error() {
+    // NAM Core refuses a Linear config without `receptive_field` or `bias` too.
+    for missing in [r#"{ "bias": true }"#, r#"{ "receptive_field": 4 }"#] {
+        let json = MINIMAL_LINEAR.replace(r#"{ "receptive_field": 4, "bias": true }"#, missing);
+        assert!(
+            matches!(NamModel::from_json_str(&json), Err(Error::Json(_))),
+            "config {missing}"
+        );
+    }
+}
+
 #[test]
 fn wavenet_config_still_parses_through_enum() {
     let m = NamModel::from_json_str(MINIMAL_WAVENET).expect("parse");

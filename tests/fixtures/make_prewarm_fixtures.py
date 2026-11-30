@@ -59,6 +59,7 @@ MODELS = [
     "a2_gated.nam",
     "a2_grouped.nam",
     "a2_head1x1.nam",
+    "a2_head_dilation.nam",
     "a2_layer1x1_film_gated.nam",
     "a2_layer1x1_film_none.nam",
     "condition_dsp_linear.nam",

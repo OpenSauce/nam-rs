@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use nam_rs::{Linear, Lstm, Model, NamModel, WaveNet};
+use nam_rs::{Linear, Lstm, Model, ModelConfig, NamModel, WaveNet};
 
 mod common;
 
@@ -167,6 +167,11 @@ fn from_nam_wavenet_matches_namcore_oracle_from_sample_zero() {
             "expected_a2_layer1x1_film_gated.json",
         ),
         (
+            "a2_head_dilation.nam",
+            "input_a2_head_dilation.json",
+            "expected_a2_head_dilation.json",
+        ),
+        (
             "conv_head.nam",
             "input_conv_head.json",
             "expected_conv_head.json",
@@ -194,6 +199,50 @@ fn from_nam_wavenet_matches_namcore_oracle_from_sample_zero() {
             "{model}: from_nam max error {err} > {TOLERANCE} (all samples)"
         );
     }
+}
+
+/// `head_dilation` spaces out the taps of a layer array's head rechannel, as a
+/// layer's dilation spaces out its own. NAM Core v0.6.0 reads it from the nested
+/// `head` block, default 1. `a2_head_dilation.nam` sets it to 3 on a 4-tap head, and
+/// no other fixture sets it at all.
+///
+/// Compared from the first sample, so the prewarm length has to count the dilated
+/// taps too: 16 samples here, where the same head undilated needs 10.
+///
+/// The second half is what ignoring the key gives, which is what this crate did
+/// through 0.4.1: the same file with the key at its default is outside the parity
+/// bounds. So the fixture can tell the two apart.
+#[test]
+fn head_dilation_matches_namcore_oracle_from_sample_zero() {
+    let nam = parse("a2_head_dilation.nam");
+    let input = load_samples("input_a2_head_dilation.json");
+    let want = load_samples("expected_a2_head_dilation.json");
+
+    let mut model = Model::from_nam(&nam).expect("build model");
+    let got = run(&mut model, &input);
+    let diff = common::diff(&got, &want);
+    eprintln!("a2_head_dilation.nam: {diff}");
+    assert!(diff.within_bounds(), "a2_head_dilation.nam: {diff}");
+    assert!(
+        diff.max_err <= TOLERANCE,
+        "a2_head_dilation.nam: from_nam max error {} > {TOLERANCE} (all samples)",
+        diff.max_err
+    );
+
+    let mut undilated = nam.clone();
+    let ModelConfig::WaveNet(cfg) = &mut undilated.config else {
+        panic!("a2_head_dilation.nam is a WaveNet");
+    };
+    assert_eq!(cfg.layers[0].head_dilation, 3);
+    cfg.layers[0].head_dilation = 1;
+    let mut model = Model::from_nam(&undilated).expect("build undilated model");
+    let got = run(&mut model, &input);
+    let diff = common::diff(&got, &want);
+    eprintln!("a2_head_dilation.nam with head_dilation ignored: {diff}");
+    assert!(
+        !diff.within_bounds(),
+        "ignoring head_dilation should be outside the parity bounds: {diff}"
+    );
 }
 
 /// LSTM against the prewarmed NAMCore oracle. NAMCore pushes its half second of

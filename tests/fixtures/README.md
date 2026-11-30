@@ -39,8 +39,9 @@ These files pin nam-rs to the reference NAM WaveNet forward pass.
 | `a2_bottleneck.nam`             | Self-generated synthetic A2, oracled by NAMCore v0.6.0: `bottleneck=2 < channels=4`, `layer1x1` maps 2→4. |
 | `a2_layer1x1_film_none.nam`     | Self-generated synthetic A2, oracled by NAMCore v0.6.0: `layer1x1_post_film` (scale) active under `gating_mode=["none"]`, channels=4. Needs a v0.6.0+ oracle: earlier NAMCore dropped this FiLM outside BLENDED. |
 | `a2_layer1x1_film_gated.nam`    | Self-generated synthetic A2, oracled by NAMCore v0.6.0: `layer1x1_post_film` (shift) active under `gating_mode=["gated"]`, Sigmoid secondary, channels=4. Needs a v0.6.0+ oracle, as above. |
+| `a2_head_dilation.nam`          | Self-generated synthetic A2, oracled by NAM Core v0.6.0: a 4-tap per-array head with `head_dilation=3`, channels=2. The only fixture that sets the key; its receptive field is 16, where the same head undilated gives 10. Needs an oracle that reads `head_dilation`, as v0.6.0 does: one that ignores the key writes the undilated output. |
 | `input_a2_*.json`               | Deterministic input (4096 samples) for each `a2_*.nam`. |
-| `expected_a2_*.json`            | NAMCore oracle output for each `a2_*.nam` (steady-state parity ≤1e-5). All v0.6.0 output at full f32 precision (9 significant digits). The six older cases were first generated on v0.5.3 at 6 significant digits, and v0.6.0 reproduced those files byte for byte; the two `a2_layer1x1_film_*` cases have only ever been v0.6.0 output. |
+| `expected_a2_*.json`            | NAMCore oracle output for each `a2_*.nam` (steady-state parity ≤1e-5). All v0.6.0 output at full f32 precision (9 significant digits). The six older cases were first generated on v0.5.3 at 6 significant digits, and v0.6.0 reproduced those files byte for byte; the two `a2_layer1x1_film_*` cases and `a2_head_dilation` have only ever been v0.6.0 output. |
 | `prewarm_samples.json`          | NAMCore v0.6.0 `GetPrewarmSamples()` for every fixture model nam-rs builds, and for each container submodel (`<file>#<index>`). Reference for `Model::prewarm_samples()` (`make_prewarm_fixtures.py`). |
 | `expected_lstm_prewarmed.json`, `expected_lstm_standard_prewarmed.json` | NAMCore v0.6.0 **prewarmed** oracle output for the two LSTM models on their existing inputs (`make_prewarm_fixtures.py`). |
 | `lstm_unsettled.nam`            | `reference_lstm.nam` with its exported initial hidden/cell state overwritten, so it does not start settled (`make_prewarm_fixtures.py`). The stock LSTM files start settled, which makes prewarm a no-op on them; this one is 0.56 off without prewarm. |
@@ -156,7 +157,8 @@ v0.6.0 oracle reproduced every one of those files byte for byte, as it did
 `expected_condition_dsp_multi`, before they were all regenerated at full precision (see
 "Oracle output precision" below). The two `a2_layer1x1_film_*` cases exercise
 `layer1x1_post_film` outside BLENDED gating, which NAMCore only applies from v0.6.0, so
-they must be generated with a v0.6.0 or later oracle:
+they must be generated with a v0.6.0 or later oracle. `a2_head_dilation` likewise needs
+an oracle that reads its `head_dilation` key, which v0.6.0 does:
 
 ```bash
 bash tests/oracle/build.sh          # build the oracle; re-run when oracle.cpp or the submodule changes

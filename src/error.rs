@@ -1,7 +1,11 @@
 use thiserror::Error;
 
 /// Errors produced when loading or building a NAM model.
+///
+/// `#[non_exhaustive]` so a new error doesn't break downstream `match`es: give a
+/// `match` on it a wildcard arm.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The `.nam` JSON could not be parsed.
     #[error("failed to parse .nam JSON: {0}")]
@@ -14,6 +18,21 @@ pub enum Error {
     /// underlying [`std::io::Error`].
     #[error("failed to read .nam data: {0}")]
     Io(#[from] std::io::Error),
+
+    /// The `.nam` file declares a format version the loaders do not accept. Carries
+    /// the `version` string as the file has it.
+    ///
+    /// The accepted versions are the ones NAM Core loads: `0.5.0` up to any `0.7.x`.
+    /// An older file, one of a newer minor or major version, and one whose `version`
+    /// string is not three dot-separated numbers are all refused, and before the `config`
+    /// is read, so a file of another version is reported as that and not as a
+    /// [`Json`](Self::Json) error about a field it lacks.
+    ///
+    /// A nested model, a `condition_dsp` or a container's submodel, carries a
+    /// version of its own and is held to the same range, so the string may be that
+    /// one and not the file's. See "File versions" in the crate-level docs.
+    #[error("unsupported .nam file version {0:?}: supported versions are 0.5.0 up to 0.7.x")]
+    UnsupportedVersion(String),
 
     /// The model's `architecture` field is not one this crate can run.
     #[error("unsupported model architecture: {0:?}")]
@@ -36,6 +55,8 @@ pub enum Error {
     /// The flat `weights` array did not contain the number of values the
     /// `config` implies (corrupt file, or a config/weights mismatch).
     #[error("weight count mismatch: config implies {expected} weights, file has {found}")]
+    // Deliberately not `#[non_exhaustive]`, unlike the rest of the parsed surface:
+    // the two counts are the whole error, so a pattern on it need not end in `..`.
     WeightCountMismatch {
         /// Number of weights the `config` implies the file must contain.
         expected: usize,

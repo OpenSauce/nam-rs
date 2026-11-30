@@ -62,6 +62,30 @@ impl Slimmable {
         self.active
     }
 
+    /// The width-dial values at which the active submodel changes: every submodel's
+    /// `max_value` except the last, in submodel order. Mirrors NAM Core's
+    /// `GetSlimmableSizeBreakpoints()`.
+    ///
+    /// There is one fewer breakpoint than there are submodels ([`len`](Self::len)),
+    /// so a single-submodel container has none. The last threshold is left out, as
+    /// in NAM Core, because the last submodel takes every value the others do not:
+    /// its own `max_value` is not a boundary the dial can cross.
+    ///
+    /// Breakpoint `i` is the smallest value for which
+    /// [`set_slim_size`](Self::set_slim_size) activates submodel `i + 1`; anything
+    /// below it activates an earlier submodel. A host can use them to snap a width
+    /// control to the submodel boundaries, or to label its steps.
+    ///
+    /// The values are the file's own, unmodified. A well-formed file lists its
+    /// submodels in ascending `max_value` order, so the breakpoints ascend too, but
+    /// this crate does not enforce that ordering at load.
+    ///
+    /// Borrows the stored thresholds: no allocation, real-time-safe.
+    pub fn size_breakpoints(&self) -> &[f32] {
+        // A built container always has at least one submodel, so this cannot underflow.
+        &self.max_values[..self.max_values.len() - 1]
+    }
+
     /// Select a submodel by index, clamping out-of-range to the last (full) submodel
     /// — mirroring NAM Core's "else last" leniency. Real-time-safe.
     pub fn select(&mut self, index: usize) {
@@ -766,6 +790,43 @@ mod tests {
         assert_eq!(s.active_index(), 2); // only 1.0 > 0.99
         s.set_slim_size(5.0);
         assert_eq!(s.active_index(), 2); // none > 5.0 -> last
+    }
+
+    #[test]
+    fn size_breakpoints_are_every_threshold_but_the_last() {
+        // The fixture's max_values are [0.33, 0.66, 1.0]. NAM Core's
+        // `GetSlimmableSizeBreakpoints()` drops the final one (its loop is
+        // `i + 1 < size()`): the last submodel is the catch-all, so its threshold is
+        // not a boundary a dial can cross.
+        let model = container();
+        let s = model.as_slimmable().unwrap();
+        assert_eq!(s.size_breakpoints(), &[0.33, 0.66]);
+        assert_eq!(s.size_breakpoints().len(), s.len() - 1);
+    }
+
+    #[test]
+    fn size_breakpoints_are_empty_for_a_single_submodel() {
+        let m = NamModel::from_json_str(TINY_SLIMMABLE_WITH_OWN_METADATA).unwrap();
+        let model = Model::from_nam(&m).unwrap();
+        let s = model.as_slimmable().unwrap();
+        assert_eq!(s.len(), 1);
+        assert!(s.size_breakpoints().is_empty());
+    }
+
+    #[test]
+    fn size_breakpoints_are_where_set_slim_size_changes_submodel() {
+        // The point of the accessor: a host snaps its dial to these values. Each one
+        // is the first value that selects the next submodel up (`max_value > value`
+        // is strict), and anything below it still selects the one before.
+        let mut model = container();
+        let breakpoints = model.as_slimmable().unwrap().size_breakpoints().to_vec();
+        let s = model.as_slimmable_mut().unwrap();
+        for (i, &b) in breakpoints.iter().enumerate() {
+            s.set_slim_size(b);
+            assert_eq!(s.active_index(), i + 1, "at breakpoint {b}");
+            s.set_slim_size(b - 1e-3);
+            assert_eq!(s.active_index(), i, "just below breakpoint {b}");
+        }
     }
 
     #[test]

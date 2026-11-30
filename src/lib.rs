@@ -69,6 +69,10 @@
 //!
 //!     // Or address a submodel by index; out of range clamps to the last one.
 //!     slim.select(0);
+//!
+//!     // The dial values where the active submodel changes, for snapping a control
+//!     // to the submodel boundaries: one fewer than there are submodels.
+//!     assert_eq!(slim.size_breakpoints().len(), slim.len() - 1);
 //! }
 //! # Ok::<(), nam_rs::Error>(())
 //! ```

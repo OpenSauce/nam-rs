@@ -170,6 +170,8 @@ fn slimmable_process_and_select_do_not_allocate() {
         m.process_buffer(&mut buffer);
         m.as_slimmable_mut().unwrap().set_slim_size(0.0);
         m.process_buffer(&mut buffer);
+        // The breakpoints are a borrow of the stored thresholds, not a fresh Vec.
+        assert_eq!(m.as_slimmable().unwrap().size_breakpoints().len(), 2);
         // reset() restores *every* submodel's settled state (iterate a Vec, copy into
         // pre-allocated buffers): still allocation-free, so a host may call it on the
         // audio thread. The same goes for the un-prewarmed variant.

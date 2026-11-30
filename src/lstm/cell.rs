@@ -18,6 +18,10 @@ pub(crate) struct LstmCell {
     /// Exported initial hidden/cell (length H each); `reset()` restores to these.
     h0: Vec<f32>,
     c0: Vec<f32>,
+    /// Hidden/cell once settled against silence, taken by `capture_settled()`;
+    /// `restore_settled()` returns to these. Empty until captured.
+    h_settled: Vec<f32>,
+    c_settled: Vec<f32>,
     // --- mutable state + scratch (pre-allocated) ---
     h: Vec<f32>,     // H
     c: Vec<f32>,     // H
@@ -54,6 +58,8 @@ impl LstmCell {
             c: c0.clone(),
             h0,
             c0,
+            h_settled: Vec::new(),
+            c_settled: Vec::new(),
             xh: vec![0.0; input_size + hidden_size],
             gates: vec![0.0; 4 * hidden_size],
         }
@@ -96,6 +102,24 @@ impl LstmCell {
     pub(crate) fn reset(&mut self) {
         self.h.copy_from_slice(&self.h0);
         self.c.copy_from_slice(&self.c0);
+    }
+
+    /// Remember the current `h`/`c` as the settled state. Allocates, so it belongs
+    /// to model construction.
+    pub(crate) fn capture_settled(&mut self) {
+        self.h_settled.clone_from(&self.h);
+        self.c_settled.clone_from(&self.c);
+    }
+
+    /// Restore `h`/`c` to what `capture_settled()` saw. Allocation-free.
+    pub(crate) fn restore_settled(&mut self) {
+        debug_assert_eq!(
+            self.h_settled.len(),
+            self.h.len(),
+            "settled state not captured"
+        );
+        self.h.copy_from_slice(&self.h_settled);
+        self.c.copy_from_slice(&self.c_settled);
     }
 
     pub(crate) fn hidden_size(&self) -> usize {

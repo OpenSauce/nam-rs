@@ -1,0 +1,733 @@
+//! Prewarm harness: a model from `Model::from_nam`, or after `Model::reset`, MUST
+//! equal a prewarmed reference from the very first sample.
+//!
+//! Every reference settles a model against silence before real audio: NAM Core's
+//! `Reset()` prewarms, and torch's forward pre-pads with zeros. `Model::from_nam`
+//! does the same, so here nothing is skipped. (`tests/parity.rs` predates this and
+//! compares steady state only, skipping the receptive field.)
+//!
+//! The opt-out, `Model::from_nam_without_prewarm` / `Model::reset_without_prewarm`,
+//! must give the zero-filled starting state instead: NAM Core with prewarm off, and
+//! this crate's own behaviour through 0.4.1.
+//!
+//! Expected numbers come from the references, never hand-authored: the NAMCore oracle
+//! outputs (prewarmed, and zero-init), the torch outputs, and `prewarm_samples.json`.
+//! See `tests/fixtures/make_prewarm_fixtures.py`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use nam_rs::{Lstm, Model, NamModel, WaveNet};
+
+/// Same tolerance as the parity contract.
+const TOLERANCE: f32 = 1e-5;
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn load_samples(name: &str) -> Vec<f32> {
+    let raw = std::fs::read_to_string(fixture(name))
+        .unwrap_or_else(|e| panic!("missing fixture {name}: {e} (see tests/fixtures/README.md)"));
+    serde_json::from_str(&raw).expect("fixture must be a JSON array of numbers")
+}
+
+fn parse(model_file: &str) -> NamModel {
+    let json = std::fs::read_to_string(fixture(model_file))
+        .unwrap_or_else(|e| panic!("missing fixture {model_file}: {e}"));
+    NamModel::from_json_str(&json).expect("parse model")
+}
+
+/// The default: a settled model.
+fn build(model_file: &str) -> Model {
+    Model::from_nam(&parse(model_file)).expect("build model")
+}
+
+/// The opt-out: a model at its zero-filled starting state.
+fn build_without_prewarm(model_file: &str) -> Model {
+    Model::from_nam_without_prewarm(&parse(model_file)).expect("build model")
+}
+
+fn run(model: &mut Model, input: &[f32]) -> Vec<f32> {
+    let mut signal = input.to_vec();
+    model.process_buffer(&mut signal);
+    signal
+}
+
+/// Largest absolute difference over EVERY sample: no receptive-field skip.
+fn max_err(got: &[f32], want: &[f32]) -> f32 {
+    assert_eq!(got.len(), want.len(), "length mismatch");
+    got.iter()
+        .zip(want)
+        .map(|(g, w)| (g - w).abs())
+        .fold(0.0_f32, f32::max)
+}
+
+/// Plain `from_nam`, run `input_file`, compare the whole output to `expected_file`.
+fn default_err(model_file: &str, input_file: &str, expected_file: &str) -> f32 {
+    let got = run(&mut build(model_file), &load_samples(input_file));
+    max_err(&got, &load_samples(expected_file))
+}
+
+/// Select submodel `i` if the model is a container; a no-op otherwise.
+fn select(model: &mut Model, i: usize) {
+    if let Some(s) = model.as_slimmable_mut() {
+        s.select(i);
+    }
+}
+
+/// Run audio through every submodel so none of them is left in its starting state.
+fn dirty(model: &mut Model, input: &[f32], submodels: usize) {
+    for j in 0..submodels {
+        select(model, j);
+        run(model, input);
+    }
+}
+
+/// (model, input, number of submodels) covering every architecture: a deep WaveNet,
+/// a WaveNet with a multi-channel `condition_dsp`, a WaveNet conditioned by an LSTM,
+/// two LSTMs (one of which does not start settled), a mixed container and a
+/// real-size A2 container.
+const STATE_CASES: [(&str, &str, usize); 7] = [
+    ("reference_standard.nam", "input_standard.json", 1),
+    (
+        "wavenet_condition_dsp.nam",
+        "input_condition_dsp_multi.json",
+        1,
+    ),
+    ("condition_dsp_lstm.nam", "input_lstm.json", 1),
+    ("reference_lstm_standard.nam", "input_lstm_standard.json", 1),
+    ("lstm_unsettled.nam", "input_lstm.json", 1),
+    ("slimmable_container.nam", "input_slim.json", 3),
+    ("namcore_a2.nam", "input_namcore_a2.json", 2),
+];
+
+// ---------------------------------------------------------------------------
+// The default: from_nam and reset() give a settled model.
+// ---------------------------------------------------------------------------
+
+/// The committed NAMCore oracle outputs are prewarmed runs. A plain `from_nam` model
+/// matches them from sample 0: no `prewarm()` call, no receptive-field skip.
+#[test]
+fn from_nam_wavenet_matches_namcore_oracle_from_sample_zero() {
+    for (model, input, expected) in [
+        (
+            "a2_grouped.nam",
+            "input_a2_grouped.json",
+            "expected_a2_grouped.json",
+        ),
+        ("a2_film.nam", "input_a2_film.json", "expected_a2_film.json"),
+        (
+            "a2_gated.nam",
+            "input_a2_gated.json",
+            "expected_a2_gated.json",
+        ),
+        (
+            "a2_blended.nam",
+            "input_a2_blended.json",
+            "expected_a2_blended.json",
+        ),
+        (
+            "a2_head1x1.nam",
+            "input_a2_head1x1.json",
+            "expected_a2_head1x1.json",
+        ),
+        (
+            "a2_bottleneck.nam",
+            "input_a2_bottleneck.json",
+            "expected_a2_bottleneck.json",
+        ),
+        (
+            "a2_layer1x1_film_none.nam",
+            "input_a2_layer1x1_film_none.json",
+            "expected_a2_layer1x1_film_none.json",
+        ),
+        (
+            "a2_layer1x1_film_gated.nam",
+            "input_a2_layer1x1_film_gated.json",
+            "expected_a2_layer1x1_film_gated.json",
+        ),
+        (
+            "conv_head.nam",
+            "input_conv_head.json",
+            "expected_conv_head.json",
+        ),
+        (
+            "post_stack_head.nam",
+            "input_post_stack_head.json",
+            "expected_post_stack_head.json",
+        ),
+        (
+            "condition_dsp_mono.nam",
+            "input_condition_dsp.json",
+            "expected_condition_dsp.json",
+        ),
+        (
+            "wavenet_condition_dsp.nam",
+            "input_condition_dsp_multi.json",
+            "expected_condition_dsp_multi.json",
+        ),
+    ] {
+        let err = default_err(model, input, expected);
+        eprintln!("{model}: from_nam max err from sample 0 = {err:.3e}");
+        assert!(
+            err <= TOLERANCE,
+            "{model}: from_nam max error {err} > {TOLERANCE} (all samples)"
+        );
+    }
+}
+
+/// LSTM against the prewarmed NAMCore oracle. NAMCore pushes its half second of
+/// silence in whole buffers, so it actually pushes a little more than
+/// `GetPrewarmSamples()`; the state has settled by then, so the outputs agree.
+///
+/// The trainer exports an initial state that is already settled, so the two stock
+/// fixtures match with or without prewarm. `lstm_unsettled.nam` starts away from the
+/// settled state: it is far off without prewarm, and it is the case that shows the
+/// default doing its job.
+#[test]
+fn from_nam_lstm_matches_namcore_oracle_from_sample_zero() {
+    for (model, input, expected, starts_settled) in [
+        (
+            "reference_lstm.nam",
+            "input_lstm.json",
+            "expected_lstm_prewarmed.json",
+            true,
+        ),
+        (
+            "reference_lstm_standard.nam",
+            "input_lstm_standard.json",
+            "expected_lstm_standard_prewarmed.json",
+            true,
+        ),
+        (
+            "lstm_unsettled.nam",
+            "input_lstm.json",
+            "expected_lstm_unsettled_prewarmed.json",
+            false,
+        ),
+    ] {
+        let err = default_err(model, input, expected);
+        eprintln!("{model}: from_nam max err from sample 0 = {err:.3e}");
+        assert!(
+            err <= TOLERANCE,
+            "{model}: from_nam max error {err} > {TOLERANCE} (all samples)"
+        );
+
+        let cold = run(&mut build_without_prewarm(model), &load_samples(input));
+        let cold_err = max_err(&cold, &load_samples(expected));
+        eprintln!("{model}: without prewarm, max err from sample 0 = {cold_err:.3e}");
+        if !starts_settled {
+            assert!(
+                cold_err > 100.0 * TOLERANCE,
+                "{model}: expected a startup transient without prewarm, got {cold_err}"
+            );
+        }
+    }
+}
+
+/// A WaveNet conditioned by an LSTM: the one case where the prewarm length is longer
+/// than the receptive field, because NAM Core gives the nested LSTM its half second.
+/// (The exact count is pinned against NAMCore in `prewarm_samples_match_namcore`.)
+#[test]
+fn from_nam_lstm_conditioned_wavenet_matches_namcore_oracle_from_sample_zero() {
+    let model = build("condition_dsp_lstm.nam");
+    assert!(
+        model.prewarm_samples() > model.receptive_field(),
+        "prewarm_samples {} should exceed receptive_field {}",
+        model.prewarm_samples(),
+        model.receptive_field()
+    );
+
+    let err = default_err(
+        "condition_dsp_lstm.nam",
+        "input_lstm.json",
+        "expected_condition_dsp_lstm_prewarmed.json",
+    );
+    eprintln!("condition_dsp_lstm.nam: from_nam max err from sample 0 = {err:.3e}");
+    assert!(
+        err <= TOLERANCE,
+        "condition_dsp_lstm.nam: from_nam max error {err} > {TOLERANCE} (all samples)"
+    );
+}
+
+/// torch's training forward pre-pads its input with zeros, which is the same thing as
+/// settling against silence. A `from_nam` model therefore matches the torch fixtures
+/// from sample 0 too, where `tests/parity.rs` has to skip the receptive field.
+#[test]
+fn from_nam_wavenet_matches_torch_reference_from_sample_zero() {
+    for (model, input, expected) in [
+        ("reference.nam", "input.json", "expected_output.json"),
+        (
+            "reference_standard.nam",
+            "input_standard.json",
+            "expected_output_standard.json",
+        ),
+        (
+            "leaky_wavenet.nam",
+            "input_leaky.json",
+            "expected_output_leaky.json",
+        ),
+    ] {
+        let err = default_err(model, input, expected);
+        eprintln!("{model}: from_nam max err from sample 0 = {err:.3e}");
+        assert!(
+            err <= TOLERANCE,
+            "{model}: from_nam max error {err} > {TOLERANCE} (all samples)"
+        );
+    }
+}
+
+/// A container comes back with EVERY submodel settled, not only the active one: a
+/// real-time-safe `select` straight after `from_nam` lands on a submodel that already
+/// matches its own prewarmed oracle from sample 0.
+#[test]
+fn from_nam_container_settles_every_submodel() {
+    let input = load_samples("input_namcore_a2.json");
+    for i in 0..2 {
+        let mut model = build("namcore_a2.nam");
+        select(&mut model, i);
+        let err = max_err(
+            &run(&mut model, &input),
+            &load_samples(&format!("expected_namcore_a2_{i}.json")),
+        );
+        eprintln!("namcore_a2 submodel {i}: from_nam max err from sample 0 = {err:.3e}");
+        assert!(
+            err <= TOLERANCE,
+            "namcore_a2 submodel {i}: from_nam max error {err} > {TOLERANCE} (all samples)"
+        );
+    }
+}
+
+/// `reset()` reproduces a freshly built model bit for bit, on every architecture and
+/// on every submodel of a container, however much audio has gone through it.
+#[test]
+fn reset_reproduces_a_freshly_built_model() {
+    for (model_file, input_file, submodels) in STATE_CASES {
+        let input = load_samples(input_file);
+        for i in 0..submodels {
+            let mut fresh = build(model_file);
+            select(&mut fresh, i);
+            let want = run(&mut fresh, &input);
+
+            let mut reused = build(model_file);
+            dirty(&mut reused, &input, submodels);
+            reused.reset();
+            select(&mut reused, i);
+            let got = run(&mut reused, &input);
+            assert_eq!(
+                got, want,
+                "{model_file} submodel {i}: reset() != freshly built"
+            );
+
+            // And again: a second reset after more audio lands in the same place.
+            dirty(&mut reused, &input, submodels);
+            reused.reset();
+            select(&mut reused, i);
+            assert_eq!(
+                run(&mut reused, &input),
+                want,
+                "{model_file} submodel {i}: second reset() != freshly built"
+            );
+        }
+    }
+}
+
+/// `reset()` restores a cached copy of the settled state rather than pushing the
+/// silence again. The result must be bit-identical to doing it the long way: back to
+/// the zero-filled state, then `prewarm()`.
+#[test]
+fn reset_is_bit_identical_to_rerunning_prewarm() {
+    for (model_file, input_file, submodels) in STATE_CASES {
+        let input = load_samples(input_file);
+        for i in 0..submodels {
+            let mut cached = build(model_file);
+            dirty(&mut cached, &input, submodels);
+            cached.reset();
+            select(&mut cached, i);
+
+            let mut rerun = build(model_file);
+            dirty(&mut rerun, &input, submodels);
+            rerun.reset_without_prewarm();
+            rerun.prewarm();
+            select(&mut rerun, i);
+
+            assert_eq!(
+                run(&mut cached, &input),
+                run(&mut rerun, &input),
+                "{model_file} submodel {i}: reset() != reset_without_prewarm() + prewarm()"
+            );
+        }
+    }
+}
+
+/// Calling `prewarm()` on an already settled model changes nothing, so a host that
+/// pre-rolls silence itself (as every host of 0.4.1 had to) gets the same output as
+/// before. Exact for a WaveNet, whose state depends only on its last
+/// `prewarm_samples()` inputs. An LSTM has no finite memory, so more silence could
+/// still move it by float noise; on these models it does not move at all.
+#[test]
+fn prewarm_on_a_settled_model_changes_nothing() {
+    for (model_file, input_file, submodels) in STATE_CASES {
+        let input = load_samples(input_file);
+        let recurrent = model_file.contains("lstm") || model_file == "slimmable_container.nam";
+        for i in 0..submodels {
+            let mut plain = build(model_file);
+            select(&mut plain, i);
+            let want = run(&mut plain, &input);
+
+            let mut again = build(model_file);
+            again.prewarm();
+            select(&mut again, i);
+            let got = run(&mut again, &input);
+
+            if recurrent {
+                let err = max_err(&got, &want);
+                eprintln!("{model_file} submodel {i}: extra prewarm moves the output by {err:.3e}");
+                assert!(
+                    err <= 1e-6,
+                    "{model_file} submodel {i}: an extra prewarm moved the output by {err}"
+                );
+            } else {
+                assert_eq!(
+                    got, want,
+                    "{model_file} submodel {i}: an extra prewarm changed the output"
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The opt-out: the zero-filled starting state.
+// ---------------------------------------------------------------------------
+
+/// `from_nam_without_prewarm` matches NAM Core with prewarm switched off
+/// (`NAM_ORACLE_ZERO_INIT=1`) from sample 0, and the default does not, so the two
+/// constructors really are different starting states.
+#[test]
+fn without_prewarm_matches_the_zero_init_oracle_from_sample_zero() {
+    for (model, input, expected) in [
+        (
+            "conv_head.nam",
+            "input_conv_head.json",
+            "expected_conv_head_zero_init.json",
+        ),
+        (
+            "post_stack_head.nam",
+            "input_post_stack_head.json",
+            "expected_post_stack_head_zero_init.json",
+        ),
+        (
+            "lstm_unsettled.nam",
+            "input_lstm.json",
+            "expected_lstm_unsettled_zero_init.json",
+        ),
+    ] {
+        let input = load_samples(input);
+        let want = load_samples(expected);
+
+        let mut cold = build_without_prewarm(model);
+        let err = max_err(&run(&mut cold, &input), &want);
+        eprintln!("{model}: without prewarm vs zero-init oracle, max err = {err:.3e}");
+        assert!(
+            err <= TOLERANCE,
+            "{model}: from_nam_without_prewarm max error {err} > {TOLERANCE} (all samples)"
+        );
+
+        // reset_without_prewarm returns to that state, also on a default-built model.
+        run(&mut cold, &input);
+        cold.reset_without_prewarm();
+        let err = max_err(&run(&mut cold, &input), &want);
+        assert!(
+            err <= TOLERANCE,
+            "{model}: reset_without_prewarm max error {err} > {TOLERANCE} (all samples)"
+        );
+        let mut settled = build(model);
+        settled.reset_without_prewarm();
+        let err = max_err(&run(&mut settled, &input), &want);
+        assert!(
+            err <= TOLERANCE,
+            "{model}: from_nam + reset_without_prewarm max error {err} > {TOLERANCE}"
+        );
+
+        // The default is a different starting state.
+        let warm_err = max_err(&run(&mut build(model), &input), &want);
+        assert!(
+            warm_err > TOLERANCE,
+            "{model}: the default unexpectedly matches the zero-init oracle ({warm_err})"
+        );
+    }
+}
+
+/// The opt-out is exactly this crate's behaviour through 0.4.1. `WaveNet::new` and
+/// `Lstm::new` are the constructors `from_nam` used to wrap and are unchanged, so a
+/// model from `from_nam_without_prewarm`, or after `reset_without_prewarm`, must
+/// reproduce them bit for bit.
+#[test]
+fn without_prewarm_is_bit_identical_to_the_raw_constructors() {
+    for (model_file, input_file) in [
+        ("reference_standard.nam", "input_standard.json"),
+        (
+            "wavenet_condition_dsp.nam",
+            "input_condition_dsp_multi.json",
+        ),
+        ("condition_dsp_lstm.nam", "input_lstm.json"),
+        ("reference_lstm_standard.nam", "input_lstm_standard.json"),
+        ("lstm_unsettled.nam", "input_lstm.json"),
+    ] {
+        let nam = parse(model_file);
+        let input = load_samples(input_file);
+
+        let mut want = input.clone();
+        if nam.architecture == "LSTM" {
+            Lstm::new(&nam)
+                .expect("build lstm")
+                .process_buffer(&mut want);
+        } else {
+            WaveNet::new(&nam)
+                .expect("build wavenet")
+                .process_buffer(&mut want);
+        }
+
+        let mut cold = build_without_prewarm(model_file);
+        assert_eq!(
+            run(&mut cold, &input),
+            want,
+            "{model_file}: from_nam_without_prewarm != raw constructor"
+        );
+
+        run(&mut cold, &input);
+        cold.reset_without_prewarm();
+        assert_eq!(
+            run(&mut cold, &input),
+            want,
+            "{model_file}: reset_without_prewarm != raw constructor"
+        );
+
+        let mut settled = build(model_file);
+        run(&mut settled, &input);
+        settled.reset_without_prewarm();
+        assert_eq!(
+            run(&mut settled, &input),
+            want,
+            "{model_file}: from_nam + reset_without_prewarm != raw constructor"
+        );
+    }
+}
+
+/// The two resets do not depend on how the model was built: `reset()` always gives
+/// the settled state, also on a model that started without prewarm.
+#[test]
+fn reset_settles_a_model_built_without_prewarm() {
+    for (model_file, input_file, submodels) in STATE_CASES {
+        let input = load_samples(input_file);
+        for i in 0..submodels {
+            let mut fresh = build(model_file);
+            select(&mut fresh, i);
+            let want = run(&mut fresh, &input);
+
+            let mut cold = build_without_prewarm(model_file);
+            dirty(&mut cold, &input, submodels);
+            cold.reset();
+            select(&mut cold, i);
+            assert_eq!(
+                run(&mut cold, &input),
+                want,
+                "{model_file} submodel {i}: reset() on a without-prewarm model is not settled"
+            );
+        }
+    }
+}
+
+/// A raw `WaveNet::new` / `Lstm::new` is not settled, and its own `prewarm()` gets it
+/// to the same place `Model::from_nam` starts from.
+#[test]
+fn raw_constructors_plus_prewarm_equal_from_nam() {
+    for (model_file, input_file) in [
+        ("reference_standard.nam", "input_standard.json"),
+        ("lstm_unsettled.nam", "input_lstm.json"),
+    ] {
+        let nam = parse(model_file);
+        let input = load_samples(input_file);
+        let want = run(&mut build(model_file), &input);
+
+        let mut got = input.clone();
+        if nam.architecture == "LSTM" {
+            let mut raw = Lstm::new(&nam).expect("build lstm");
+            raw.prewarm();
+            raw.process_buffer(&mut got);
+        } else {
+            let mut raw = WaveNet::new(&nam).expect("build wavenet");
+            raw.prewarm();
+            raw.process_buffer(&mut got);
+        }
+        assert_eq!(got, want, "{model_file}: raw + prewarm() != from_nam");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The prewarm length.
+// ---------------------------------------------------------------------------
+
+/// `prewarm_samples()` equals NAMCore's `GetPrewarmSamples()` for every fixture model,
+/// and for each container submodel once selected.
+#[test]
+fn prewarm_samples_match_namcore() {
+    let raw = std::fs::read_to_string(fixture("prewarm_samples.json"))
+        .expect("prewarm_samples.json (see tests/fixtures/make_prewarm_fixtures.py)");
+    let counts: BTreeMap<String, usize> = serde_json::from_str(&raw).expect("parse counts");
+    assert!(!counts.is_empty());
+
+    for (key, &want) in &counts {
+        let (file, submodel) = match key.split_once('#') {
+            Some((file, index)) => (file, Some(index.parse::<usize>().expect("submodel index"))),
+            None => (key.as_str(), None),
+        };
+        let mut model = build(file);
+        if let Some(index) = submodel {
+            select(&mut model, index);
+        }
+        assert_eq!(
+            model.prewarm_samples(),
+            want,
+            "{key}: prewarm_samples() disagrees with NAMCore"
+        );
+    }
+}
+
+/// The LSTM prewarm length is half a second at the file's own sample rate.
+#[test]
+fn lstm_prewarm_samples_track_the_files_sample_rate() {
+    let mut nam = parse("reference_lstm.nam");
+
+    for (rate, want) in [(48_000.0, 24_000), (44_100.0, 22_050), (96_000.0, 48_000)] {
+        nam.sample_rate = Some(rate);
+        let model = Model::from_nam(&nam).expect("build lstm");
+        assert_eq!(model.prewarm_samples(), want, "sample_rate {rate}");
+    }
+
+    // No `sample_rate` in the file: nam-rs assumes 48 kHz everywhere, here included.
+    nam.sample_rate = None;
+    let model = Model::from_nam(&nam).expect("build lstm");
+    assert_eq!(model.expected_sample_rate(), 48_000.0);
+    assert_eq!(model.prewarm_samples(), 24_000);
+}
+
+/// A nonsensical sample rate must not make `from_nam` (which now prewarms) hang, or
+/// skip the prewarm: the count stays within a sane range.
+#[test]
+fn lstm_prewarm_samples_are_bounded_for_nonsense_sample_rates() {
+    let mut nam = parse("reference_lstm.nam");
+
+    for rate in [0.0, -48_000.0, f64::NAN, f64::NEG_INFINITY] {
+        nam.sample_rate = Some(rate);
+        let model = Model::from_nam(&nam).expect("build lstm");
+        assert_eq!(model.prewarm_samples(), 1, "sample_rate {rate}");
+    }
+    for rate in [1e12, f64::INFINITY, f64::MAX] {
+        nam.sample_rate = Some(rate);
+        let model = Model::from_nam(&nam).expect("build lstm (terminates)");
+        let n = model.prewarm_samples();
+        assert!(
+            (1..=1_000_000).contains(&n),
+            "sample_rate {rate}: prewarm_samples {n} is not bounded"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live oracle, real captures (local only).
+// ---------------------------------------------------------------------------
+
+/// Run the NAMCore oracle binary on `model`: prewarmed (its default), or with prewarm
+/// off. `None` when the binary is not built.
+fn run_oracle(model: &Path, signal: &[f32], zero_init: bool) -> Option<Vec<f32>> {
+    use std::process::Command;
+
+    let oracle = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oracle/build/oracle");
+    if !oracle.exists() {
+        return None;
+    }
+    let stem = model
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let scratch = std::env::temp_dir().join(format!(
+        "nam_rs_prewarm_{}_{stem}_{zero_init}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let in_path = scratch.join("in.json");
+    let out_path = scratch.join("out.json");
+    std::fs::write(&in_path, serde_json::to_string(signal).unwrap()).unwrap();
+    let mut command = Command::new(&oracle);
+    command.arg(model).arg(&in_path).arg(&out_path);
+    if zero_init {
+        command.env("NAM_ORACLE_ZERO_INIT", "1");
+    } else {
+        command.env_remove("NAM_ORACLE_ZERO_INIT");
+    }
+    let status = command.status().unwrap();
+    assert!(status.success(), "oracle failed on {model:?}");
+    let want = serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    std::fs::remove_dir_all(&scratch).ok();
+    Some(want)
+}
+
+/// Real A2 captures (gitignored) against the live NAMCore oracle from sample 0: the
+/// default against the prewarmed oracle, the opt-out against the oracle with prewarm
+/// off. Skips when the oracle binary or the captures are absent (e.g. CI).
+#[test]
+fn real_a2_captures_match_namcore_oracle_from_sample_zero() {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/examples");
+    let Ok(entries) = std::fs::read_dir(&examples) else {
+        eprintln!("skip: no tests/examples dir");
+        return;
+    };
+
+    let signal: Vec<f32> = (0..8192)
+        .map(|i| (i as f32 * 0.019).sin() * 0.5 + (i as f32 * 0.0031).sin() * 0.2)
+        .collect();
+
+    let mut checked = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("nam") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_owned();
+        let (Some(prewarmed), Some(zero_init)) = (
+            run_oracle(&path, &signal, false),
+            run_oracle(&path, &signal, true),
+        ) else {
+            eprintln!("skip: oracle binary not built");
+            return;
+        };
+        let json = std::fs::read_to_string(&path).unwrap();
+        let nam = NamModel::from_json_str(&json).unwrap();
+
+        let mut model =
+            Model::from_nam(&nam).unwrap_or_else(|e| panic!("{name:?}: build failed {e:?}"));
+        let err = max_err(&run(&mut model, &signal), &prewarmed);
+        eprintln!("{name:?}: from_nam vs prewarmed oracle, max err from sample 0 = {err:.2e}");
+        assert!(
+            err <= TOLERANCE,
+            "{name:?}: from_nam max error {err} > {TOLERANCE} (all samples)"
+        );
+
+        let mut cold = Model::from_nam_without_prewarm(&nam).unwrap();
+        let err = max_err(&run(&mut cold, &signal), &zero_init);
+        eprintln!(
+            "{name:?}: without prewarm vs zero-init oracle, max err from sample 0 = {err:.2e}"
+        );
+        assert!(
+            err <= TOLERANCE,
+            "{name:?}: from_nam_without_prewarm max error {err} > {TOLERANCE} (all samples)"
+        );
+        checked += 1;
+    }
+    eprintln!("real A2 capture parity from sample 0: checked {checked} file(s)");
+}

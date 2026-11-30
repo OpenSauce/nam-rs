@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Generate the prewarm fixtures, oracled by NAMCore.
 
-Two outputs, both the reference for `Model::prewarm` / `Model::prewarm_samples`:
+These are the reference for prewarming: `Model::from_nam` and `Model::reset` return a
+settled model, `Model::prewarm_samples` says how long settling takes, and
+`Model::from_nam_without_prewarm` opts out.
 
 * `prewarm_samples.json` — NAMCore's `GetPrewarmSamples()` for every fixture model
   nam-rs builds, keyed by file name. A `SlimmableContainer` also gets one entry per
@@ -20,6 +22,11 @@ Two outputs, both the reference for `Model::prewarm` / `Model::prewarm_samples`:
   length is longer than its receptive field. Assembled from two existing fixtures
   (`condition_dsp_mono.nam` with its `condition_dsp` swapped for `reference_lstm.nam`),
   so it adds no new weights.
+
+* `expected_conv_head_zero_init.json`, `expected_post_stack_head_zero_init.json`,
+  `expected_lstm_unsettled_zero_init.json` — the oracle with prewarm switched OFF
+  (`NAM_ORACLE_ZERO_INIT=1`), on existing inputs. The reference for the opt-out path,
+  `Model::from_nam_without_prewarm`, from the first sample.
 
 Every LSTM listed here carries a `sample_rate`. That matters: without one NAMCore
 prewarms a single sample (its sample rate is unknown, `-1`), whereas nam-rs assumes the
@@ -80,6 +87,18 @@ PREWARMED_CASES = [
         "input_lstm.json",
         "expected_condition_dsp_lstm_prewarmed.json",
     ),
+]
+
+
+# (model, existing input, new zero-init expectation): the oracle with prewarm off.
+ZERO_INIT_CASES = [
+    ("conv_head.nam", "input_conv_head.json", "expected_conv_head_zero_init.json"),
+    (
+        "post_stack_head.nam",
+        "input_post_stack_head.json",
+        "expected_post_stack_head_zero_init.json",
+    ),
+    ("lstm_unsettled.nam", "input_lstm.json", "expected_lstm_unsettled_zero_init.json"),
 ]
 
 
@@ -153,6 +172,14 @@ def main():
         with open(os.path.join(HERE, expected_file), "w") as f:
             json.dump(expected, f)
         print(f"{model_file}: oracled {len(expected)} prewarmed samples -> {expected_file}")
+
+    for model_file, input_file, expected_file in ZERO_INIT_CASES:
+        with open(os.path.join(HERE, input_file)) as f:
+            signal = json.load(f)
+        expected = run_oracle(os.path.join(HERE, model_file), signal, zero_init=True)
+        with open(os.path.join(HERE, expected_file), "w") as f:
+            json.dump(expected, f)
+        print(f"{model_file}: oracled {len(expected)} zero-init samples -> {expected_file}")
 
 
 if __name__ == "__main__":

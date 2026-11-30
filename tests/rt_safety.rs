@@ -8,7 +8,7 @@
 //! outside the guard.
 
 use assert_no_alloc::*;
-use nam_rs::{Lstm, Model, NamModel, WaveNet};
+use nam_rs::{Linear, Lstm, Model, NamModel, WaveNet};
 
 #[cfg(debug_assertions)]
 #[global_allocator]
@@ -149,6 +149,29 @@ fn lstm_process_buffer_does_not_allocate() {
 }
 
 #[test]
+fn linear_process_and_reset_do_not_allocate() {
+    // The raw type, with no warm-up call outside the guard: both entry points and
+    // `reset`. One response is longer than the block kernel's block and one shorter,
+    // and each is fed enough for its history to be moved back to the front of its
+    // buffer more than once, so that move runs under the guard as well.
+    for name in ["linear_long.nam", "linear_short_bias.nam"] {
+        let mut net = Linear::new(&parse_fixture(name)).expect("build Linear");
+        let mut buffer = vec![0.0_f32; 2100]; // > the block kernel's block
+        assert_no_alloc(|| {
+            for _ in 0..4 {
+                net.process_buffer(&mut buffer);
+                for s in buffer.iter_mut() {
+                    *s = net.process_sample(*s);
+                }
+            }
+            net.reset();
+            net.process_buffer(&mut buffer);
+            let _ = net.process_sample(0.5);
+        });
+    }
+}
+
+#[test]
 fn slimmable_process_and_select_do_not_allocate() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/slimmable_container.nam");
@@ -182,12 +205,15 @@ fn slimmable_process_and_select_do_not_allocate() {
 }
 
 /// A WaveNet with a nested condition_dsp, a WaveNet conditioned by an LSTM, an LSTM,
-/// and a container (an LSTM and two WaveNets): every shape state can take.
-const STATEFUL_FIXTURES: [&str; 4] = [
+/// a container (an LSTM and two WaveNets), a Linear, and a WaveNet conditioned by a
+/// Linear: every shape state can take.
+const STATEFUL_FIXTURES: [&str; 6] = [
     "wavenet_condition_dsp.nam",
     "condition_dsp_lstm.nam",
     "reference_lstm.nam",
     "slimmable_container.nam",
+    "linear_long.nam",
+    "condition_dsp_linear.nam",
 ];
 
 fn parse_fixture(name: &str) -> NamModel {
@@ -276,13 +302,17 @@ fn prewarm_does_not_allocate() {
 fn reset_on_a_hand_wrapped_raw_model_does_not_allocate() {
     // A `Model` assembled around a raw `WaveNet::new` / `Lstm::new` has no captured
     // settled state, so `reset` clears and re-runs the prewarm. Slower, but it must
-    // still not allocate.
+    // still not allocate. (A raw `Linear::new` has nothing to capture: its reset is
+    // the same clear either way.)
     let mut wavenet = Model::WaveNet(Box::new(
         WaveNet::new(&parse_fixture("wavenet_condition_dsp.nam")).expect("build WaveNet"),
     ));
     let mut lstm = Model::Lstm(Lstm::new(&parse_fixture("reference_lstm.nam")).expect("build"));
+    let mut linear =
+        Model::Linear(Linear::new(&parse_fixture("linear_short_bias.nam")).expect("build"));
     assert_no_alloc(|| {
         wavenet.reset();
         lstm.reset();
+        linear.reset();
     });
 }

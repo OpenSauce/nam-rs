@@ -5,6 +5,7 @@ use crate::error::Error;
 use crate::linear::Linear;
 use crate::lstm::Lstm;
 use crate::model::{ModelConfig, NamModel, SlimmableConfig};
+use crate::sequential::Sequential;
 use crate::wavenet::WaveNet;
 
 /// A runnable NAM model of any supported architecture.
@@ -26,6 +27,8 @@ pub enum Model {
     Linear(Linear),
     /// A width-selectable container of submodels.
     Slimmable(Slimmable),
+    /// A chain of complete models run in series.
+    Sequential(Sequential),
 }
 
 /// A width-selectable set of pre-built submodels (NAM Core `SlimmableContainer`).
@@ -212,11 +215,14 @@ impl Model {
     /// output samples are already what the model produces once it has been running,
     /// and match NAM Core from the first sample. NAM Core's `Reset()` does the same.
     /// See [`Model::prewarm`] for what that means and why it matters. Every submodel
-    /// of a [`Slimmable`] container is settled, not only the active one.
+    /// of a [`Slimmable`] container is settled, not only the active one. A
+    /// [`Sequential`] chain is settled as a chain, the silence passing through its
+    /// children in series.
     ///
     /// Settling runs the forward pass over [`prewarm_samples`](Self::prewarm_samples)
-    /// samples of silence, once, here. The settled state is kept, so
-    /// [`Model::reset`] can return to it without running the model again.
+    /// samples of silence, once, here (a [`Sequential`] over its receptive field as
+    /// well). The settled state is kept, so [`Model::reset`] can return to it
+    /// without running the model again.
     ///
     /// For a model that starts from zero-filled history instead, as every model did
     /// up to and including 0.4.1, use [`Model::from_nam_without_prewarm`].
@@ -250,13 +256,15 @@ impl Model {
     }
 
     /// Build the runtime at its zero-filled starting state, with no settled state
-    /// captured yet. A container's submodels are built the same way; [`Model::settle`]
-    /// then settles each of them.
-    fn build(model: &NamModel) -> Result<Self, Error> {
+    /// captured yet. A container's submodels and a chain's children are built the
+    /// same way; [`Model::settle`] then settles each submodel, and a chain as a
+    /// whole.
+    pub(crate) fn build(model: &NamModel) -> Result<Self, Error> {
         match &model.config {
             ModelConfig::WaveNet(_) => Ok(Model::WaveNet(Box::new(WaveNet::new(model)?))),
             ModelConfig::Lstm(_) => Ok(Model::Lstm(Lstm::new(model)?)),
             ModelConfig::Linear(_) => Ok(Model::Linear(Linear::new(model)?)),
+            ModelConfig::Sequential(_) => Ok(Model::Sequential(Sequential::build(model)?)),
             ModelConfig::Slimmable(cfg) => {
                 if cfg.submodels.is_empty() {
                     return Err(Error::UnsupportedFeature("empty SlimmableContainer".into()));
@@ -294,7 +302,9 @@ impl Model {
     fn settle(&mut self) {
         match self {
             Model::Slimmable(s) => s.submodels.iter_mut().for_each(Model::settle),
-            Model::WaveNet(_) | Model::Lstm(_) | Model::Linear(_) => {
+            // A chain settles as one model: its children rest against each other's
+            // output, not each against silence.
+            Model::WaveNet(_) | Model::Lstm(_) | Model::Linear(_) | Model::Sequential(_) => {
                 self.prewarm();
                 self.capture_settled();
                 self.restore_settled();
@@ -312,6 +322,7 @@ impl Model {
             // resting output left there.
             Model::Linear(l) => l.capture_settled(),
             Model::Slimmable(s) => s.submodels.iter_mut().for_each(Model::capture_settled),
+            Model::Sequential(s) => s.capture_settled(),
         }
     }
 
@@ -322,6 +333,7 @@ impl Model {
             Model::Lstm(l) => l.restore_settled(),
             Model::Linear(l) => l.restore_settled(),
             Model::Slimmable(s) => s.submodels.iter_mut().for_each(Model::restore_settled),
+            Model::Sequential(s) => s.restore_settled(),
         }
     }
 
@@ -332,11 +344,21 @@ impl Model {
     ///
     /// The nested model is built raw, never prewarmed on its own: it is settled, and
     /// its settled state captured, as part of the WaveNet that owns it.
+    ///
+    /// A [`Sequential`] is refused here, on its own or inside a container, with
+    /// [`Error::UnsupportedFeature`]. The owning WaveNet settles what is nested in
+    /// it by running silence for its own prewarm length, and a chain needs its
+    /// receptive field on top of that (see "Settling" on [`Sequential`]). NAM Core
+    /// is no reference for the shape either: it loads it, and v0.6.0 crashes
+    /// running it when a child of the chain is a WaveNet.
     pub(crate) fn from_nam_conditioning(model: &NamModel) -> Result<Self, Error> {
         match &model.config {
             ModelConfig::WaveNet(_) => {
                 Ok(Model::WaveNet(Box::new(WaveNet::new_conditioning(model)?)))
             }
+            _ if crate::sequential::is_or_contains_sequential(model) => Err(
+                Error::UnsupportedFeature("a Sequential as a condition_dsp".into()),
+            ),
             _ => Model::build(model),
         }
     }
@@ -348,6 +370,7 @@ impl Model {
             Model::Lstm(l) => l.process_buffer(io),
             Model::Linear(l) => l.process_buffer(io),
             Model::Slimmable(s) => s.submodels[s.active].process_buffer(io),
+            Model::Sequential(s) => s.process_buffer(io),
         }
     }
 
@@ -358,6 +381,7 @@ impl Model {
             Model::Lstm(l) => l.process_sample(x),
             Model::Linear(l) => l.process_sample(x),
             Model::Slimmable(s) => s.submodels[s.active].process_sample(x),
+            Model::Sequential(s) => s.process_sample(x),
         }
     }
 
@@ -371,7 +395,8 @@ impl Model {
     ///
     /// For a [`Slimmable`] container it restores every submodel and leaves the active
     /// selection where it is, so a later [`Slimmable::select`] cannot surface stale
-    /// state from a previously active submodel.
+    /// state from a previously active submodel. For a [`Sequential`] it restores
+    /// every child of the chain.
     ///
     /// To go back to the zero-filled starting state instead, use
     /// [`Model::reset_without_prewarm`].
@@ -391,8 +416,9 @@ impl Model {
     ///
     /// The samples that follow are a startup transient again, exactly as on a model
     /// built without prewarm. For a [`Slimmable`] container this resets every
-    /// submodel and leaves the active selection where it is. Allocation-free, and
-    /// safe to call on the audio thread.
+    /// submodel and leaves the active selection where it is, and for a
+    /// [`Sequential`] it resets every child. Allocation-free, and safe to call on
+    /// the audio thread.
     pub fn reset_without_prewarm(&mut self) {
         match self {
             Model::WaveNet(w) => w.reset(),
@@ -402,6 +428,7 @@ impl Model {
                 .submodels
                 .iter_mut()
                 .for_each(Model::reset_without_prewarm),
+            Model::Sequential(s) => s.reset_without_prewarm(),
         }
     }
 
@@ -426,6 +453,14 @@ impl Model {
     /// A [`Slimmable`] container prewarms **every** submodel, each with its own
     /// length, not only the active one.
     ///
+    /// A [`Sequential`] pushes the silence through its children in series, and for
+    /// longer: `prewarm_samples()` plus [`receptive_field`](Self::receptive_field)
+    /// zeros. A child further down the chain is not fed silence but the resting
+    /// output of the child before it, so its history has to fill with that as well.
+    /// NAM Core stops at `prewarm_samples()`, rounded up to a whole buffer, which
+    /// leaves where its chain starts depending on the buffer size; see
+    /// [`Sequential`].
+    ///
     /// It allocates nothing, but it is a setup call and not one for the audio thread:
     /// it runs the full forward pass over `prewarm_samples()` samples, which for an
     /// LSTM is half a second of audio.
@@ -436,6 +471,7 @@ impl Model {
             // Silence leaves a Linear's history as it is: there is nothing to push.
             Model::Linear(_) => {}
             Model::Slimmable(s) => s.submodels.iter_mut().for_each(Model::prewarm),
+            Model::Sequential(s) => s.prewarm(),
         }
     }
 
@@ -453,16 +489,22 @@ impl Model {
     ///   settled from the start.
     /// - **[`Slimmable`]:** the active submodel's length. `prewarm` itself settles
     ///   every submodel, each with its own length.
+    /// - **[`Sequential`]:** the sum of its children's lengths. This one is NAM
+    ///   Core's figure and not the whole of what the chain needs: `from_nam` and
+    ///   `prewarm` run the chain for this plus its
+    ///   [`receptive_field`](Self::receptive_field), so that each child's history
+    ///   fills with the resting output of the child before it.
     ///
     /// Use this, not [`receptive_field`](Self::receptive_field), if you push the
     /// silence yourself: the receptive field of an LSTM is `0`, but it still needs
-    /// settling.
+    /// settling. For a [`Sequential`] push both, one after the other.
     pub fn prewarm_samples(&self) -> usize {
         match self {
             Model::WaveNet(w) => w.prewarm_samples(),
             Model::Lstm(l) => l.prewarm_samples(),
             Model::Linear(l) => l.prewarm_samples(),
             Model::Slimmable(s) => s.submodels[s.active].prewarm_samples(),
+            Model::Sequential(s) => s.prewarm_samples(),
         }
     }
 
@@ -476,23 +518,35 @@ impl Model {
     /// different rate, resample to this rate before [`crate::Model::process_buffer`]
     /// and back afterwards — resampling is the caller's responsibility. Mirrors NAM
     /// Core's `GetExpectedSampleRate()`.
+    ///
+    /// A [`Sequential`] that states no rate of its own reports its children's, as
+    /// in NAM Core: the rate of the first child that has one. Its children cannot
+    /// disagree, since a chain whose stated rates differ does not load.
     pub fn expected_sample_rate(&self) -> f64 {
         match self {
             Model::WaveNet(w) => w.expected_sample_rate,
             Model::Lstm(l) => l.expected_sample_rate,
             Model::Linear(l) => l.expected_sample_rate,
             Model::Slimmable(s) => s.expected_sample_rate,
+            Model::Sequential(s) => s.expected_sample_rate,
         }
     }
 
     /// Output loudness in dBFS RMS, if the file records it — see
     /// [`crate::Metadata::loudness`], and note it is not LUFS.
+    ///
+    /// This and the two calibration levels come from the file's own `metadata`
+    /// block, as in NAM Core. A [`Slimmable`] container or a [`Sequential`] chain
+    /// reports its own, never those of the models nested in it, and `None` when it
+    /// has none: the loudness of an amp is not the loudness of that amp through an
+    /// impulse response.
     pub fn loudness(&self) -> Option<f32> {
         match self {
             Model::WaveNet(w) => w.loudness,
             Model::Lstm(l) => l.loudness,
             Model::Linear(l) => l.loudness,
             Model::Slimmable(s) => s.loudness,
+            Model::Sequential(s) => s.loudness,
         }
     }
 
@@ -503,6 +557,7 @@ impl Model {
             Model::Lstm(l) => l.input_level_dbu,
             Model::Linear(l) => l.input_level_dbu,
             Model::Slimmable(s) => s.input_level_dbu,
+            Model::Sequential(s) => s.input_level_dbu,
         }
     }
 
@@ -513,6 +568,7 @@ impl Model {
             Model::Lstm(l) => l.output_level_dbu,
             Model::Linear(l) => l.output_level_dbu,
             Model::Slimmable(s) => s.output_level_dbu,
+            Model::Sequential(s) => s.output_level_dbu,
         }
     }
 
@@ -534,22 +590,32 @@ impl Model {
     /// For a Linear this is the length of its impulse response in taps. It is the
     /// opposite case: a receptive field, and nothing to settle, because its
     /// zero-filled history is already the settled state.
+    ///
+    /// For a [`Sequential`] it is the receptive field of the chain as one filter.
+    /// Each child reaches one sample less far back than its own receptive field,
+    /// which counts the current sample, and those reaches add up: a WaveNet of
+    /// 4093 followed by a Linear of 6000 taps gives `4092 + 5999 + 1 = 10092`. An
+    /// LSTM child has no receptive field and adds nothing, and a chain of nothing
+    /// but LSTMs reports `0`.
     pub fn receptive_field(&self) -> usize {
         match self {
             Model::WaveNet(w) => w.receptive_field(),
             Model::Lstm(_) => 0,
             Model::Linear(l) => l.receptive_field(),
             Model::Slimmable(s) => s.submodels[s.active].receptive_field(),
+            Model::Sequential(s) => s.receptive_field(),
         }
     }
 
     /// Number of output channels this model emits, matching NAM Core. WaveNet defers to
-    /// its post-stack head / last layer-array; LSTM and Linear are always mono. Used when this model
-    /// is a nested `condition_dsp` whose rows become the parent's N-wide conditioning.
+    /// its post-stack head / last layer-array; LSTM, Linear and Sequential are always
+    /// mono. Used when this model is a nested `condition_dsp` whose rows become the
+    /// parent's N-wide conditioning.
     pub(crate) fn num_output_channels(&self) -> usize {
         match self {
             Model::WaveNet(w) => w.num_output_channels(),
-            Model::Lstm(_) | Model::Linear(_) => 1,
+            // A chain's children are built mono, the last one included.
+            Model::Lstm(_) | Model::Linear(_) | Model::Sequential(_) => 1,
             Model::Slimmable(s) => s.submodels[s.active].num_output_channels(),
         }
     }
@@ -571,12 +637,20 @@ impl Model {
                 l.process_buffer(&mut out[..n]);
             }
             Model::Slimmable(s) => s.submodels[s.active].process_block_multi(input, out, n),
+            Model::Sequential(s) => {
+                // Mono, like the two above. (Not reached today: a Sequential is
+                // refused as a `condition_dsp`.)
+                out[..n].copy_from_slice(&input[..n]);
+                s.process_buffer(&mut out[..n]);
+            }
         }
     }
 
     /// The width-selectable container, if this model is one. Use it to drive the
     /// slim dial ([`Slimmable::select`] / [`Slimmable::set_slim_size`]); every other
-    /// model returns `None`.
+    /// model returns `None`. That includes a [`Sequential`] with a container among
+    /// its children: that child runs its last submodel, the full one, and NAM
+    /// Core's Sequential does not pass the dial on to its children either.
     pub fn as_slimmable(&self) -> Option<&Slimmable> {
         match self {
             Model::Slimmable(s) => Some(s),
@@ -604,6 +678,7 @@ const _: () = {
     let _ = assert_send_sync::<Lstm>;
     let _ = assert_send_sync::<Linear>;
     let _ = assert_send_sync::<Slimmable>;
+    let _ = assert_send_sync::<Sequential>;
 };
 
 /// Refuse a container NAM Core's `ContainerModel` constructor refuses, with
@@ -616,7 +691,8 @@ const _: () = {
 ///   is the full one.
 /// - **A submodel at another sample rate.** Every submodel runs on the same audio.
 ///   A rate a file does not state is unknown and matches anything, on either side,
-///   as in NAM Core.
+///   as in NAM Core. A Sequential submodel that states none presents the rate of
+///   its children, as it does there.
 fn check_container(model: &NamModel, cfg: &SlimmableConfig) -> Result<(), Error> {
     for (i, pair) in cfg.submodels.windows(2).enumerate() {
         if pair[1].max_value <= pair[0].max_value {
@@ -639,7 +715,11 @@ fn check_container(model: &NamModel, cfg: &SlimmableConfig) -> Result<(), Error>
     }
     if let Some(rate) = model.sample_rate {
         for (i, sm) in cfg.submodels.iter().enumerate() {
-            if sm.model.sample_rate.is_some_and(|sub| sub != rate) {
+            if sm
+                .model
+                .resolved_sample_rate()
+                .is_some_and(|sub| sub != rate)
+            {
                 return Err(Error::UnsupportedFeature(format!(
                     "SlimmableContainer submodel {i} has a different sample rate from \
                      the container ({rate} Hz)"

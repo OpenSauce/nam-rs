@@ -788,3 +788,569 @@ fn every_committed_fixture_still_loads() {
     }
     assert!(seen >= 20, "only {seen} fixtures found");
 }
+
+// ---------------------------------------------------------------------------
+// Sequential: NAM Core's load rules, and where this crate draws the line elsewhere.
+// ---------------------------------------------------------------------------
+
+/// A Sequential file around `models`, stating 48 kHz.
+fn sequential(models: Vec<Value>) -> Value {
+    json!({
+        "version": "0.7.0",
+        "architecture": "Sequential",
+        "config": { "models": models },
+        "weights": [],
+        "sample_rate": 48000,
+    })
+}
+
+/// `file` stating `rate`, or no rate at all for `Value::Null`.
+fn at_rate(mut file: Value, rate: Value) -> Value {
+    match rate {
+        Value::Null => {
+            file.as_object_mut().unwrap().remove("sample_rate");
+        }
+        rate => file["sample_rate"] = rate,
+    }
+    file
+}
+
+/// What this crate makes of a crafted Sequential file.
+#[derive(Debug)]
+enum Ours {
+    Loads,
+    /// The loader refuses it: not a `.nam` document this crate reads.
+    Json,
+    UnsupportedArchitecture,
+    UnsupportedVersion(&'static str),
+    /// `Model::from_nam` refuses it, with a message that contains this.
+    UnsupportedFeature(&'static str),
+    WeightCountMismatch {
+        expected: usize,
+        found: usize,
+    },
+    ConfigTooLarge,
+}
+
+/// One crafted file: whether NAM Core v0.6.0 loads it, and what this crate does.
+struct LoadRule {
+    label: &'static str,
+    file: Value,
+    nam_core_loads: bool,
+    ours: Ours,
+}
+
+/// Every Sequential load rule, as a file that breaks it or sits just inside it.
+///
+/// `nam_core_loads` is NAM Core's own verdict, not a reading of `sequential.cpp`:
+/// `nam_core_gives_these_verdicts_on_the_sequential_load_rules` puts each file
+/// through the oracle. Where the two columns disagree the comment says why.
+fn sequential_load_rules() -> Vec<LoadRule> {
+    let wavenet = || fixture("reference.nam");
+    let lstm = || fixture("reference_lstm.nam");
+    let linear = || fixture("linear_short.nam");
+    let linear_bias = || fixture("linear_short_bias.nam");
+    let none = || Value::Null;
+    let chain = || sequential(vec![wavenet(), linear()]);
+    // A WaveNet with three output channels: NAM Core's `condition_dsp` example.
+    let three_out = || fixture("wavenet_condition_dsp.nam")["config"]["condition_dsp"].clone();
+    // A Linear with two input channels and the weights NAM Core wants for one.
+    let two_in = || {
+        let mut file = linear();
+        file["config"]["in_channels"] = json!(2);
+        let taps = file["weights"].as_array().unwrap().clone();
+        file["weights"] = [taps.clone(), taps].concat().into();
+        file
+    };
+    let container = |last: Value| {
+        let mut file = fixture("slimmable_container.nam");
+        file["config"]["submodels"][2]["model"] = last;
+        file
+    };
+    let conditioned_by = |condition_dsp: Value| {
+        let mut file = fixture("condition_dsp_mono.nam");
+        file["config"]["condition_dsp"] = condition_dsp;
+        file
+    };
+
+    let mut rules = Vec::new();
+    let mut rule = |label, file, nam_core_loads, ours| {
+        rules.push(LoadRule {
+            label,
+            file,
+            nam_core_loads,
+            ours,
+        })
+    };
+
+    // --- The layout -----------------------------------------------------------
+    rule("a WaveNet then a Linear", chain(), true, Ours::Loads);
+    rule("one child", sequential(vec![lstm()]), true, Ours::Loads);
+    rule(
+        "no children",
+        sequential(vec![]),
+        false,
+        Ours::UnsupportedFeature("empty Sequential"),
+    );
+    let mut file = chain();
+    file["config"].as_object_mut().unwrap().remove("models");
+    rule("no models key", file, false, Ours::Json);
+    let mut file = chain();
+    file["config"]["models"] = json!({ "first": wavenet() });
+    rule("models is an object", file, false, Ours::Json);
+    rule(
+        "a child that is a number",
+        sequential(vec![wavenet(), json!(3)]),
+        false,
+        Ours::Json,
+    );
+    for (label, key) in [
+        ("a child without a version", "version"),
+        ("a child without an architecture", "architecture"),
+        ("a child without a config", "config"),
+        ("a child without weights", "weights"),
+    ] {
+        let mut child = linear();
+        child.as_object_mut().unwrap().remove(key);
+        rule(label, sequential(vec![wavenet(), child]), false, Ours::Json);
+    }
+    let mut file = chain();
+    file["weights"] = json!([0.5]);
+    rule(
+        "weights at the top level",
+        file,
+        false,
+        Ours::WeightCountMismatch {
+            expected: 0,
+            found: 1,
+        },
+    );
+    // The older layout: bare child configs, the weights concatenated on top. NAM
+    // Core stops at the weights; the parser here stops at the first bare child.
+    let weights = [
+        wavenet()["weights"].as_array().unwrap().clone(),
+        linear()["weights"].as_array().unwrap().clone(),
+    ]
+    .concat();
+    let mut file = sequential(vec![
+        wavenet()["config"].clone(),
+        linear()["config"].clone(),
+    ]);
+    rule(
+        "the older layout, without its weights",
+        file.clone(),
+        false,
+        Ours::Json,
+    );
+    file["weights"] = weights.into();
+    rule("the older layout", file, false, Ours::Json);
+    let mut file = chain();
+    file["architecture"] = json!("sequential");
+    rule(
+        "the architecture in lower case",
+        file,
+        false,
+        Ours::UnsupportedArchitecture,
+    );
+
+    // --- Sample rates: every stated one must be the same ----------------------
+    rule(
+        "rate: only the children state one",
+        at_rate(chain(), none()),
+        true,
+        Ours::Loads,
+    );
+    rule(
+        "rate: nobody states one",
+        at_rate(
+            sequential(vec![at_rate(wavenet(), none()), at_rate(lstm(), none())]),
+            none(),
+        ),
+        true,
+        Ours::Loads,
+    );
+    rule(
+        "rate: one child states none",
+        sequential(vec![at_rate(wavenet(), none()), linear()]),
+        true,
+        Ours::Loads,
+    );
+    rule(
+        "rate: the wrapper differs from its children",
+        at_rate(chain(), json!(44100)),
+        false,
+        Ours::UnsupportedFeature("sample rate"),
+    );
+    rule(
+        "rate: the children differ and the wrapper states none",
+        at_rate(
+            sequential(vec![wavenet(), at_rate(linear(), json!(44100))]),
+            none(),
+        ),
+        false,
+        Ours::UnsupportedFeature("sample rate"),
+    );
+    rule(
+        "rate: the second child differs from the wrapper",
+        sequential(vec![wavenet(), at_rate(linear(), json!(44100))]),
+        false,
+        Ours::UnsupportedFeature("sample rate"),
+    );
+    rule(
+        "rate: the first child states none, the second differs from the wrapper",
+        sequential(vec![
+            at_rate(wavenet(), none()),
+            at_rate(linear(), json!(44100)),
+        ]),
+        false,
+        Ours::UnsupportedFeature("sample rate"),
+    );
+    rule(
+        "rate: only the second child states one",
+        at_rate(
+            sequential(vec![
+                at_rate(wavenet(), none()),
+                at_rate(lstm(), json!(44100)),
+            ]),
+            none(),
+        ),
+        true,
+        Ours::Loads,
+    );
+    // NAM Core writes an unknown rate as -1, and reads one in a file the same way.
+    rule(
+        "rate: the wrapper says -1",
+        at_rate(sequential(vec![at_rate(lstm(), json!(44100))]), json!(-1)),
+        true,
+        Ours::Loads,
+    );
+    rule(
+        "rate: a child says -1",
+        sequential(vec![at_rate(lstm(), json!(-1)), linear()]),
+        true,
+        Ours::Loads,
+    );
+    // A nested Sequential that states no rate presents its children's.
+    let inner_at = |rate: Value| {
+        at_rate(
+            sequential(vec![at_rate(lstm(), none()), at_rate(lstm(), rate)]),
+            none(),
+        )
+    };
+    rule(
+        "rate: a nested chain's children differ from the outer chain",
+        sequential(vec![inner_at(json!(44100)), linear()]),
+        false,
+        Ours::UnsupportedFeature("sample rate"),
+    );
+    rule(
+        "rate: a nested chain's children agree with the outer chain",
+        sequential(vec![inner_at(json!(48000)), linear()]),
+        true,
+        Ours::Loads,
+    );
+    rule(
+        "rate: a nested chain states none anywhere",
+        sequential(vec![inner_at(none()), linear()]),
+        true,
+        Ours::Loads,
+    );
+    rule(
+        "rate: a submodel chain's children differ from the container",
+        container(inner_at(json!(44100))),
+        false,
+        Ours::UnsupportedFeature("sample rate"),
+    );
+    rule(
+        "rate: a submodel chain's own rate differs from the container",
+        container(at_rate(inner_at(none()), json!(44100))),
+        false,
+        Ours::UnsupportedFeature("sample rate"),
+    );
+    rule(
+        "rate: a submodel chain states none anywhere",
+        container(inner_at(none())),
+        true,
+        Ours::Loads,
+    );
+
+    // --- Children are held to their own rules ---------------------------------
+    let mut child = linear();
+    child["version"] = json!("0.4.0");
+    rule(
+        "a child of an unsupported version",
+        sequential(vec![wavenet(), child]),
+        false,
+        Ours::UnsupportedVersion("0.4.0"),
+    );
+    let mut child = linear();
+    child["version"] = json!("0.7.3");
+    rule(
+        "a child of a later 0.7.x",
+        sequential(vec![wavenet(), child]),
+        true,
+        Ours::Loads,
+    );
+    let mut child = linear();
+    child["architecture"] = json!("Transformer");
+    rule(
+        "a child of an unknown architecture",
+        sequential(vec![wavenet(), child]),
+        false,
+        Ours::Json,
+    );
+    let mut child = linear();
+    child["weights"].as_array_mut().unwrap().pop();
+    rule(
+        "a child one weight short",
+        sequential(vec![wavenet(), child]),
+        false,
+        Ours::WeightCountMismatch {
+            expected: 61,
+            found: 60,
+        },
+    );
+    // Adjacent children must agree on the channel count. Here every model is mono,
+    // so the child that is not is refused for that, with its own error.
+    rule(
+        "channels: three out into one in",
+        sequential(vec![three_out(), linear()]),
+        false,
+        Ours::UnsupportedFeature("mono-output"),
+    );
+    rule(
+        "channels: one out into two in",
+        sequential(vec![wavenet(), two_in()]),
+        false,
+        Ours::UnsupportedFeature("2 input"),
+    );
+
+    // --- Nesting ----------------------------------------------------------------
+    rule(
+        "a chain in a chain",
+        sequential(vec![chain(), lstm()]),
+        true,
+        Ours::Loads,
+    );
+    rule(
+        "a container in a chain",
+        sequential(vec![fixture("slimmable_container.nam"), linear()]),
+        true,
+        Ours::Loads,
+    );
+    rule(
+        "a chain as a container's submodel",
+        container(chain()),
+        true,
+        Ours::Loads,
+    );
+
+    // --- What NAM Core loads and this crate does not ----------------------------
+    // Mono only: NAM Core's chain takes the first child's input channels and gives
+    // the last child's output channels.
+    rule(
+        "channels: the last child has three outputs",
+        sequential(vec![linear(), three_out()]),
+        true,
+        Ours::UnsupportedFeature("mono-output"),
+    );
+    rule(
+        "channels: the first child has two inputs",
+        sequential(vec![two_in(), linear()]),
+        true,
+        Ours::UnsupportedFeature("2 input"),
+    );
+    // A chain is not settled by the WaveNet it conditions, and NAM Core v0.6.0
+    // crashes running one that has a WaveNet child, so there is nothing to match.
+    rule(
+        "a chain as a condition_dsp",
+        conditioned_by(sequential(vec![lstm(), linear_bias()])),
+        true,
+        Ours::UnsupportedFeature("condition_dsp"),
+    );
+    rule(
+        "a chain in a container as a condition_dsp",
+        conditioned_by(container(sequential(vec![lstm(), linear_bias()]))),
+        true,
+        Ours::UnsupportedFeature("condition_dsp"),
+    );
+    // A Linear with no taps is refused wherever it is (see the Linear tests).
+    let mut child = linear();
+    child["config"]["receptive_field"] = json!(0);
+    child["weights"] = json!([]);
+    rule(
+        "a child Linear with no taps",
+        sequential(vec![wavenet(), child]),
+        true,
+        Ours::UnsupportedFeature("receptive_field"),
+    );
+    // The loader's ceilings: nesting deeper than the JSON parser goes, and a chain
+    // that would take more than `2^20` samples of silence to settle.
+    let mut deep = sequential(vec![linear()]);
+    for _ in 0..60 {
+        deep = sequential(vec![deep]);
+    }
+    rule("sixty chains deep", deep, true, Ours::Json);
+    let slow = at_rate(lstm(), json!(768_000));
+    rule(
+        "three LSTMs that each prewarm for 384,000 samples",
+        at_rate(sequential(vec![slow; 3]), json!(768_000)),
+        true,
+        Ours::ConfigTooLarge,
+    );
+
+    rules
+}
+
+#[test]
+fn sequential_load_rules_hold() {
+    for LoadRule {
+        label, file, ours, ..
+    } in sequential_load_rules()
+    {
+        let result = NamModel::from_json_str(&file.to_string()).and_then(|nam| {
+            // Both constructors, and they have to agree.
+            let cold = Model::from_nam_without_prewarm(&nam).map(drop);
+            let built = Model::from_nam(&nam).map(drop);
+            assert_eq!(built.is_ok(), cold.is_ok(), "{label}: {built:?} / {cold:?}");
+            built
+        });
+        let as_expected = match (&ours, &result) {
+            (Ours::Loads, Ok(())) => true,
+            (Ours::Json, Err(Error::Json(_))) => true,
+            (Ours::UnsupportedArchitecture, Err(Error::UnsupportedArchitecture(_))) => true,
+            (Ours::UnsupportedVersion(want), Err(Error::UnsupportedVersion(found))) => {
+                found == want
+            }
+            (Ours::UnsupportedFeature(want), Err(Error::UnsupportedFeature(why))) => {
+                why.contains(want)
+            }
+            (
+                Ours::WeightCountMismatch { expected, found },
+                Err(Error::WeightCountMismatch {
+                    expected: e,
+                    found: f,
+                }),
+            ) => (expected, found) == (e, f),
+            (Ours::ConfigTooLarge, Err(Error::ConfigTooLarge)) => true,
+            _ => false,
+        };
+        assert!(as_expected, "{label}: expected {ours:?}, got {result:?}");
+    }
+}
+
+/// The `nam_core_loads` column of `sequential_load_rules` against the live NAM Core
+/// oracle. Run it after moving the NAM Core submodule: a rule that has changed
+/// fails here. Skips when the oracle binary is not built, as in CI.
+#[test]
+fn nam_core_gives_these_verdicts_on_the_sequential_load_rules() {
+    let oracle = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oracle/build/oracle");
+    if !oracle.exists() {
+        eprintln!("skip: oracle binary not built");
+        return;
+    }
+    let scratch = std::env::temp_dir().join(format!(
+        "nam_rs_sequential_load_rules_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut checked = 0;
+    for (i, rule) in sequential_load_rules().into_iter().enumerate() {
+        let path = scratch.join(format!("rule_{i}.nam"));
+        std::fs::write(&path, rule.file.to_string()).unwrap();
+        let output = std::process::Command::new(&oracle)
+            .arg("--prewarm-samples")
+            .arg(&path)
+            .output()
+            .expect("run the oracle");
+        assert_eq!(
+            output.status.success(),
+            rule.nam_core_loads,
+            "NAM Core on {:?}: {}",
+            rule.label,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        checked += 1;
+    }
+    std::fs::remove_dir_all(&scratch).ok();
+    eprintln!("NAM Core agreed on {checked} Sequential load verdicts");
+}
+
+#[test]
+fn a_sequential_shares_one_history_budget_between_its_children() {
+    // As a container does between its submodels: each child fits the budget on its
+    // own, and the chain of them does not. Refused before any child is built.
+    let child = |dilation: u64| {
+        let mut file = fixture("reference_standard.nam");
+        file["config"]["layers"][0]["dilations"][0] = json!(dilation);
+        file
+    };
+    // Half the receptive-field ceiling. (The raw constructor, which allocates the
+    // history and does not run a prewarm of that length.)
+    let big = child(1 << 18);
+    assert!(WaveNet::new(&parse(&big)).is_ok());
+    assert_too_large(
+        &parse(&sequential(vec![big; 9])),
+        "nine children past the budget",
+    );
+
+    // And a child that is too large on its own is refused as it is anywhere else,
+    // in a chain, and in a chain in a chain.
+    for shift in [63, 62, 40] {
+        let huge = child(1 << shift);
+        assert_too_large(
+            &parse(&sequential(vec![fixture("linear_short.nam"), huge.clone()])),
+            &format!("child dilation 2^{shift}"),
+        );
+        assert_too_large(
+            &parse(&sequential(vec![sequential(vec![huge])])),
+            &format!("grandchild dilation 2^{shift}"),
+        );
+    }
+}
+
+#[test]
+fn a_long_chain_of_small_children_loads() {
+    // Nothing caps the number of children but the file itself: each one is a whole
+    // model that the file has to spell out, and costs a fixed amount to build.
+    // Two thousand two-tap averagers, each a delay of half a sample.
+    let averager = json!({
+        "version": "0.5.4", "architecture": "Linear",
+        "config": { "receptive_field": 2, "bias": false },
+        "weights": [0.5, 0.5],
+    });
+    let chain = sequential(vec![averager; 2000]);
+    let mut model = Model::from_nam(&parse(&chain)).expect("2000 children");
+    assert_eq!(model.receptive_field(), 2001);
+    assert_eq!(model.prewarm_samples(), 0);
+    // A steady input comes out as itself once it has passed through all of them.
+    let mut io = vec![0.25_f32; 2100];
+    model.process_buffer(&mut io);
+    assert!((io[2099] - 0.25).abs() < 1e-5, "got {}", io[2099]);
+}
+
+#[test]
+fn chains_nested_past_the_parser_s_depth_are_a_json_error_not_a_stack_overflow() {
+    // `serde_json` stops at 128 levels of nesting, and each Sequential is three of
+    // them (the file, its config, the list of models). So about forty deep is as
+    // far as a file can go, which is what keeps every recursive walk of the parsed
+    // file shallow. Far past it, and a long way past it:
+    for depth in [50, 100_000] {
+        let text = [
+            r#"{"version":"0.7.0","architecture":"Sequential","config":{"models":["#.repeat(depth),
+            fixture("linear_short.nam").to_string(),
+            r#"]},"weights":[],"sample_rate":48000}"#.repeat(depth),
+        ]
+        .concat();
+        let err = NamModel::from_json_str(&text).expect_err("too deep");
+        assert!(matches!(err, Error::Json(_)), "depth {depth}: {err:?}");
+    }
+
+    // Thirty deep is inside it, and loads.
+    let mut file = fixture("linear_short.nam");
+    for _ in 0..30 {
+        file = sequential(vec![file]);
+    }
+    let model = Model::from_nam(&parse(&file)).expect("thirty deep");
+    assert_eq!(model.receptive_field(), 61);
+}

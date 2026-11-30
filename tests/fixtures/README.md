@@ -53,6 +53,9 @@ These files pin nam-rs to the reference NAM WaveNet forward pass.
 | `expected_linear_short.json`, `expected_linear_short_bias.json`, `expected_linear_long.json` | NAM Core v0.6.0 oracle output for each, on `input.json` (the two short ones) and `input_standard.json` (the long one). |
 | `condition_dsp_linear.nam`      | `condition_dsp_mono.nam` with its nested `condition_dsp` swapped for `linear_short_bias.nam` (`make_linear_fixtures.py`): a Linear nested in a WaveNet, whose prewarm length (10) is shorter than its receptive field. |
 | `expected_condition_dsp_linear.json` | NAM Core v0.6.0 oracle output for `condition_dsp_linear.nam` on `input.json`. |
+| `sequential_wavenet_linear.nam`, `sequential_lstm_linear.nam`, `sequential_three.nam`, `sequential_unsettled.nam`, `sequential_nested.nam` | Self-generated Sequential models (`make_sequential_fixtures.py`), each a wrapper around fixtures already here: `reference.nam` then `linear_short.nam`; `reference_lstm.nam` then `linear_short_bias.nam`; `reference.nam`, `reference_lstm.nam`, then `linear_short_bias.nam`, with no `sample_rate` on the wrapper; `lstm_unsettled.nam` then `linear_short_bias.nam`; and a container (`linear_short.nam` below 0.5, `reference.nam` above) then a Sequential of `linear_short_bias.nam` and `leaky_wavenet.nam`. |
+| `expected_sequential_*.json`    | NAM Core v0.6.0 oracle output for each, on `input.json` (`wavenet_linear`, `three`, `nested`) or `input_lstm.json` (`lstm_linear`, `unsettled`). |
+| `expected_sequential_wavenet_linear_zero_init.json`, `expected_sequential_unsettled_zero_init.json` | NAM Core v0.6.0 oracle output for those two with prewarm **off**, on the same inputs. Reference for `Model::from_nam_without_prewarm` on a chain. |
 
 ## Linear fixtures
 
@@ -91,6 +94,45 @@ reset at another rate than the file's, and refuses a reset at an unknown one, so
 oracle needs the rate to run at. The harness resets a model at the rate its file gives,
 which is unknown (-1) for a file that gives none, and the reset throws. NAM Core itself
 loads such a file, as nam-rs does.
+
+## Sequential fixtures
+
+NAM Core's `example_models` has no Sequential, so `make_sequential_fixtures.py` wraps
+fixtures that are already committed and oracles the result with NAM Core:
+
+```bash
+bash tests/oracle/build.sh          # build the oracle; re-run when oracle.cpp or the submodule changes
+python3 tests/fixtures/make_linear_fixtures.py       # the Linear children
+python3 tests/fixtures/make_sequential_fixtures.py
+python3 tests/fixtures/make_prewarm_fixtures.py      # records their prewarm lengths
+```
+
+A Sequential file is a wrapper with empty `weights` around `config.models`, a list of
+complete `.nam` files. The script copies each child in whole, so the files add no new
+weights and reproduce exactly.
+
+**What the expected output says about how a chain starts.** NAM Core prewarms a
+Sequential as a chain, silence through every child in series, for the sum of the
+children's prewarm lengths rounded up to a whole number of buffers. The oracle harness
+resets a model with one buffer the length of the input, 2048 samples for all five, so
+NAM Core's prewarm ran for 2048 samples on the two chains without an LSTM and for
+24,576 on the three with one. That is long enough for every child of every chain to
+settle: beyond the sum of its children's prewarm lengths, the most any of these chains
+needs is about a hundred samples, to fill the histories of the children after the
+first. So these files record the settled start, which is the one nam-rs always gives. With a buffer shorter than the chain needs, NAM Core starts short of
+it: reset with 32 samples, `sequential_wavenet_linear.nam` opens `2.2e-2` away from
+what it gives here. `tests/prewarm.rs` pins that
+(`namcore_starts_a_sequential_short_of_settled_on_a_short_buffer`) against the live
+binary.
+
+`sequential_unsettled.nam` is the chain that needs its prewarm: its LSTM starts away
+from the settled state, and at rest it puts out a constant that is not zero, so the
+Linear behind it settles with that in its history and not with silence. Settling each child on
+its own and then running them in series is `6.8e-2` off this file's expected output.
+
+`sequential_three.nam` states no `sample_rate` on the wrapper. NAM Core then takes the
+rate from the children, which is what lets the oracle run it at all: its Linear refuses
+to be reset at an unknown rate.
 
 ## LSTM fixtures
 
@@ -189,9 +231,11 @@ its sources and say to rebuild (see `tests/oracle/README.md`).
 The oracle-derived files are the ones written by `make_a2_synthetic_fixtures.py`,
 `make_conv_head_fixture.py`, `make_condition_dsp.py`, `make_condition_dsp_multi.py`,
 `make_post_stack_head.py`, `make_namcore_a2_fixture.py`, `make_linear_fixtures.py`,
-`make_prewarm_fixtures.py` and `make_slimmable_wavenet_fixture.py`. Re-running all nine
-(the Linear one before the prewarm one, which reads its files) regenerates every one of them
-and should leave the `.nam`, `input_*.json` and `prewarm_samples.json` files unchanged.
+`make_sequential_fixtures.py`, `make_prewarm_fixtures.py` and
+`make_slimmable_wavenet_fixture.py`. Re-running all ten (the Linear one, then the
+Sequential one, then the prewarm one: each reads the files of the one before)
+regenerates every one of them and should leave the `.nam`, `input_*.json` and
+`prewarm_samples.json` files unchanged.
 The `expected_output*.json` and `expected_slim_*.json` files come from torch
 (`gen_fixtures.py`, `make_slim_fixtures.py`) and are not touched by the oracle.
 

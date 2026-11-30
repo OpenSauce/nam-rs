@@ -114,7 +114,10 @@ impl Linear {
     pub fn new(model: &NamModel) -> Result<Self, Error> {
         let cfg = match &model.config {
             ModelConfig::Linear(cfg) => cfg,
-            ModelConfig::WaveNet(_) | ModelConfig::Lstm(_) | ModelConfig::Slimmable(_) => {
+            ModelConfig::WaveNet(_)
+            | ModelConfig::Lstm(_)
+            | ModelConfig::Slimmable(_)
+            | ModelConfig::Sequential(_) => {
                 return Err(Error::UnsupportedArchitecture(model.architecture.clone()))
             }
         };
@@ -193,7 +196,18 @@ impl Linear {
 
     /// Convolve one block of at most [`MAX_BLOCK`] samples in place.
     fn process_block(&mut self, io: &mut [f32]) {
-        let n = io.len();
+        // Output `t` reads the `taps.len()` samples that end at input `t`.
+        let first = self.append(io) - self.hist_len;
+        let taps = self.taps.as_slice();
+        for (t, y) in io.iter_mut().enumerate() {
+            *y = self.bias + dot(taps, &self.buf[first + t..first + t + taps.len()]);
+        }
+    }
+
+    /// Write one block of at most [`MAX_BLOCK`] samples after the history, and
+    /// return where in [`Self::buf`] its first sample went.
+    fn append(&mut self, block: &[f32]) -> usize {
+        let n = block.len();
         debug_assert!(n <= MAX_BLOCK);
         // Out of room: move the newest `hist_len` samples back to the front. The
         // buffer has at least `hist_len` spare past them, so this happens at most
@@ -202,15 +216,23 @@ impl Linear {
             self.buf.copy_within(self.w - self.hist_len..self.w, 0);
             self.w = self.hist_len;
         }
-        self.buf[self.w..self.w + n].copy_from_slice(io);
-
-        // Output `t` reads the `taps.len()` samples that end at input `t`.
-        let first = self.w - self.hist_len;
-        let taps = self.taps.as_slice();
-        for (t, y) in io.iter_mut().enumerate() {
-            *y = self.bias + dot(taps, &self.buf[first + t..first + t + taps.len()]);
-        }
+        let at = self.w;
+        self.buf[at..at + n].copy_from_slice(block);
         self.w += n;
+        at
+    }
+
+    /// Take `input` into the history and compute no output. Allocation-free.
+    ///
+    /// It leaves the model exactly where [`Linear::process_buffer`] on the same
+    /// samples would, at the cost of a copy. For the prewarm of a
+    /// [`Sequential`](crate::Sequential) that ends in a Linear: the chain's output
+    /// is thrown away there, and convolving a long response over the whole of the
+    /// chain's settling time to produce it would be most of the cost of loading.
+    pub(crate) fn absorb(&mut self, input: &[f32]) {
+        for block in input.chunks(MAX_BLOCK) {
+            self.append(block);
+        }
     }
 
     /// Clear the input history, returning the model to the state [`Linear::new`]
@@ -523,6 +545,31 @@ mod tests {
             model.reset();
             let fresh = run(&mut Linear::new(&file).expect("build"), &x);
             assert_eq!(run(&mut model, &x), fresh, "{taps} taps, reset");
+        }
+    }
+
+    #[test]
+    fn absorb_leaves_the_model_where_processing_would() {
+        for taps in [1, 5, 300, MAX_BLOCK + 300] {
+            let weights: Vec<f32> = signal(taps).iter().map(|w| w / taps as f32).collect();
+            let file = linear_file(taps, true, &[&weights[..], &[-0.125]].concat());
+            let x = signal(3 * MAX_BLOCK + 77);
+            let probe = signal(2 * MAX_BLOCK + 9);
+
+            let mut processed = Linear::new(&file).expect("build");
+            run(&mut processed, &x);
+            let want = run(&mut processed, &probe);
+
+            // In one go, and in uneven pieces that straddle a block.
+            let mut absorbed = Linear::new(&file).expect("build");
+            absorbed.absorb(&x);
+            assert_eq!(run(&mut absorbed, &probe), want, "{taps} taps, one call");
+
+            let mut pieces = Linear::new(&file).expect("build");
+            for piece in x.chunks(700) {
+                pieces.absorb(piece);
+            }
+            assert_eq!(run(&mut pieces, &probe), want, "{taps} taps, in pieces");
         }
     }
 

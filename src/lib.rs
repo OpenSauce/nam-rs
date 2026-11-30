@@ -52,9 +52,11 @@
 //! - **Linear** — an impulse response, convolved directly with the input.
 //! - **SlimmableContainer** — a multiplexer over complete standalone submodels, each
 //!   itself a full model.
+//! - **Sequential** — complete models run in series, each on the output of the one
+//!   before it: an amp model followed by an impulse response, for instance.
 //!
-//! NAM Core's other two architectures, ConvNet and Sequential, are not implemented:
-//! a file that declares one fails at load with [`Error::UnsupportedArchitecture`].
+//! NAM Core's remaining architecture, ConvNet, is not implemented: a file that
+//! declares it fails at load with [`Error::UnsupportedArchitecture`].
 //!
 //! A Linear model runs with one input and one output channel, at the file's own
 //! sample rate. NAM Core goes further in four ways that this crate does not: it
@@ -62,7 +64,17 @@
 //! resamples the response when run at another rate, it switches to an FFT
 //! convolution for long responses, and it can load a response from a `.wav`.
 //! [`Linear`] has the details, and the order the file stores the taps in. A Linear
-//! can also be a container's submodel or a WaveNet's `condition_dsp`.
+//! can also be a container's submodel, a WaveNet's `condition_dsp` or a child of a
+//! Sequential.
+//!
+//! A `Sequential` holds its children as complete models, of any architecture here,
+//! another Sequential included, and it can itself be a container's submodel. It
+//! follows NAM Core's load rules: at least one child, no weights of its own, and
+//! every stated sample rate the same. Three things NAM Core does are not here. The
+//! chain is mono, as every model in this crate is. A Sequential is refused as a
+//! WaveNet's `condition_dsp`, with [`Error::UnsupportedFeature`]. And a container
+//! among its children runs its full submodel with no dial to turn, which is NAM
+//! Core's behaviour too. [`Sequential`] has the details, and how a chain is settled.
 //!
 //! A `SlimmableContainer` carries a width dial as a CPU/quality trade-off. Each
 //! submodel keeps its own state, so switching mid-stream leaves the newly-selected
@@ -134,7 +146,9 @@
 //! channels, grouped convolutions whose channel counts are not divisible by the group
 //! count, a layer with no `layer1x1` whose bottleneck is not as wide as its channels,
 //! a container with no submodels, one whose `max_value`s do not ascend to at least
-//! 1.0, or one with a submodel at another sample rate, and similar. Most of these NAM
+//! 1.0, or one with a submodel at another sample rate, a Sequential with no children,
+//! with weights of its own, or with children at different sample rates, and similar.
+//! Most of these NAM
 //! Core refuses too, or runs only through undefined behaviour. Three it does run are
 //! refused here all the same, because a zero width leaves a size in the file that
 //! nothing bounds, and their output is silence or a constant: an LSTM with
@@ -147,7 +161,8 @@
 //! So is a file that describes a model far larger than any real one. A WaveNet whose
 //! dilations add up to an enormous receptive field, for instance, fails with
 //! [`Error::ConfigTooLarge`] and is never built, where it would otherwise exhaust
-//! memory or spend minutes prewarming. The ceilings are listed on that error. (A
+//! memory or spend minutes prewarming. So does a Sequential whose children would
+//! take as long between them. The ceilings are listed on that error. (A
 //! Linear's response has none of its own. Every tap of it is a weight in the file,
 //! so a `receptive_field` the weights do not back is an
 //! [`Error::WeightCountMismatch`], found before anything is allocated.)
@@ -169,8 +184,9 @@
 //! It may hold fields this crate does not read, so compare [`NamModel::version`]
 //! yourself if you want to tell the user.
 //!
-//! A nested model, a `condition_dsp` or a container's submodel, declares a version of
-//! its own. Each is held to the same range, as in NAM Core, and each can be a later
+//! A nested model, a `condition_dsp`, a container's submodel or a Sequential's child,
+//! declares a version of its own. Each is held to the same range, as in NAM Core, and
+//! each can be a later
 //! `0.7.x` when the file's own version is not, so a host that warns should look at
 //! the nested versions too.
 //!
@@ -198,6 +214,15 @@
 //! `SlimmableContainer` both settle every submodel and leave the active selection
 //! where it is.
 //!
+//! A `Sequential` is settled as a chain: the silence goes through its children in
+//! series, because a child rests against the output of the one before it, and a
+//! settled model with biases does not put out silence. NAM Core does the same, for
+//! the sum of the children's prewarm lengths rounded up to a whole buffer, which
+//! is not always long enough for a later child's history to fill, so where its
+//! chain starts depends on the host's buffer size. This crate runs the chain for
+//! its receptive field as well, and it always starts settled: the state NAM Core
+//! reaches whenever its buffer is long enough. [`Sequential`] has the details.
+//!
 //! **Opting out.** [`Model::from_nam_without_prewarm`] and
 //! [`Model::reset_without_prewarm`] give the zero-filled starting state instead. That
 //! is what `from_nam` and `reset` did up to and including 0.4.1, so use them if you
@@ -210,12 +235,14 @@
 //! prewarm, as in NAM Core, where the factory settles a model and the constructors do
 //! not. Their own `prewarm()` settles them, and their `reset()` returns to the raw
 //! starting state. [`Linear::new`] is a raw constructor too, with nothing to prewarm:
-//! it returns the same model `from_nam` does.
+//! it returns the same model `from_nam` does. A [`Sequential`] has no constructor of
+//! its own: `from_nam` is the way to build one.
 //!
 //! ## Sample rate
 //!
 //! A `.nam` is captured at a specific rate ([`Model::expected_sample_rate`], 48 kHz
-//! when the file does not say). `nam-rs` does *not* resample — feed the model audio at
+//! when the file does not say, and for a Sequential that does not say, the rate its
+//! children state). `nam-rs` does *not* resample — feed the model audio at
 //! that rate, or resample in your host first. A mismatched rate produces silently
 //! wrong output, because the model's dilations and recurrence are defined in samples,
 //! not in seconds. A Linear is no exception: NAM Core resamples an impulse response
@@ -340,6 +367,7 @@ mod lstm;
 mod model;
 mod model_runtime;
 mod reader;
+mod sequential;
 mod wavenet;
 
 pub use error::Error;
@@ -348,9 +376,10 @@ pub use lstm::Lstm;
 pub use model::{
     ActivationSpec, Date, FilmConfig, GatingMode, Head1x1Config, Layer1x1Config, LayerArrayConfig,
     LinearConfig, LstmConfig, Metadata, ModelConfig, NamModel, PostStackHeadConfig,
-    SlimmableConfig, SlimmableSubmodel, WaveNetConfig, DEFAULT_SAMPLE_RATE,
+    SequentialConfig, SlimmableConfig, SlimmableSubmodel, WaveNetConfig, DEFAULT_SAMPLE_RATE,
 };
 pub use model_runtime::{Model, Slimmable};
+pub use sequential::Sequential;
 pub use wavenet::WaveNet;
 
 /// Compiles the code blocks in `README.md` as doctests so the README cannot drift

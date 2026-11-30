@@ -54,8 +54,9 @@
 //! [`Model::reset`] settle every submodel, so the first switch to each one lands on a
 //! settled model.
 //! NAM Core instead resets a submodel as it switches to it.
-//! [`Slimmable::select_and_reset`] opts in to that: the incoming submodel starts from
-//! its settled state on every switch, not only the first.
+//! [`Slimmable::select_and_reset`] and [`Slimmable::set_slim_size_and_reset`] opt in
+//! to that: the incoming submodel starts from its settled state on every switch, not
+//! only the first.
 //! Switching allocates nothing and takes no locks either way, so it is safe to call
 //! from the audio thread.
 //!
@@ -76,6 +77,7 @@
 //!     // The same, but the submodel is reset before it takes over, as NAM Core
 //!     // does, instead of resuming from the state it was last left in.
 //!     slim.select_and_reset(1);
+//!     slim.set_slim_size_and_reset(0.5);
 //!
 //!     // The dial values where the active submodel changes, for snapping a control
 //!     // to the submodel boundaries: one fewer than there are submodels.

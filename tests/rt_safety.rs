@@ -221,6 +221,12 @@ fn slimmable_select_and_reset_does_not_allocate() {
             m.as_slimmable_mut().unwrap().select_and_reset(n - 1);
             m.as_slimmable_mut().unwrap().select_and_reset(usize::MAX);
             m.process_buffer(&mut buffer);
+            // The dial-flavoured twin: down to the first submodel, up to the last,
+            // then a move that crosses no breakpoint.
+            for v in [0.0, 1.0, 0.9] {
+                m.as_slimmable_mut().unwrap().set_slim_size_and_reset(v);
+                m.process_buffer(&mut buffer);
+            }
         });
     }
 }

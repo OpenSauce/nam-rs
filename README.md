@@ -115,8 +115,7 @@ seconds.
 **Startup and reset.** `Model::from_nam()` returns a model already settled against
 silence, so there is no startup transient and the output matches NAM Core from the first
 sample. `Model::reset()` returns to that state without allocating. The
-[crate docs](https://docs.rs/nam-rs) cover opting out, and the one case where NAM Core's
-own starting state depends on the host.
+[crate docs](https://docs.rs/nam-rs) cover opting out.
 
 **Levels.** `Model::loudness()`, `input_level_dbu()` and `output_level_dbu()` give the
 calibration numbers for gain-staging. `nam-rs` runs the forward pass only: the DC blocker

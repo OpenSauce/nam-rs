@@ -42,10 +42,13 @@ These files pin nam-rs to the reference NAM WaveNet forward pass.
 | `a2_head_dilation.nam`          | Self-generated synthetic A2, oracled by NAM Core v0.6.0: a 4-tap per-array head with `head_dilation=3`, channels=2. The only fixture that sets the key; its receptive field is 16, where the same head undilated gives 10. Needs an oracle that reads `head_dilation`, as v0.6.0 does: one that ignores the key writes the undilated output. |
 | `input_a2_*.json`               | Deterministic input (4096 samples) for each `a2_*.nam`. |
 | `expected_a2_*.json`            | NAMCore oracle output for each `a2_*.nam` (steady-state parity ≤1e-5). All v0.6.0 output at full f32 precision (9 significant digits). The six older cases were first generated on v0.5.3 at 6 significant digits, and v0.6.0 reproduced those files byte for byte; the two `a2_layer1x1_film_*` cases and `a2_head_dilation` have only ever been v0.6.0 output. |
-| `prewarm_samples.json`          | NAMCore v0.6.0 `GetPrewarmSamples()` for every fixture model nam-rs builds, and for each container submodel (`<file>#<index>`). Reference for `Model::prewarm_samples()` (`make_prewarm_fixtures.py`). |
+| `prewarm_samples.json`          | NAMCore v0.6.0 `GetPrewarmSamples()` for every fixture model nam-rs builds, and for each container submodel (`<file>#<index>`). Reference for `Model::prewarm_samples()` (`make_prewarm_fixtures.py`). One entry is a known difference: `lstm_unsettled_no_rate.nam` is 1 here and 24000 in nam-rs (see "An LSTM that states no sample rate" below). |
 | `expected_lstm_prewarmed.json`, `expected_lstm_standard_prewarmed.json` | NAMCore v0.6.0 **prewarmed** oracle output for the two LSTM models on their existing inputs (`make_prewarm_fixtures.py`). |
 | `lstm_unsettled.nam`            | `reference_lstm.nam` with its exported initial hidden/cell state overwritten, so it does not start settled (`make_prewarm_fixtures.py`). The stock LSTM files start settled, which makes prewarm a no-op on them; this one is 0.56 off without prewarm. |
 | `expected_lstm_unsettled_prewarmed.json` | NAMCore v0.6.0 prewarmed oracle output for `lstm_unsettled.nam` on `input_lstm.json`. |
+| `lstm_unsettled_no_rate.nam`    | `lstm_unsettled.nam` with its `sample_rate` key removed (`make_prewarm_fixtures.py`): the one LSTM fixture that states no rate. |
+| `expected_lstm_unsettled_no_rate_prewarmed.json` | NAMCore v0.6.0 prewarmed oracle output for `lstm_unsettled_no_rate.nam` on `input_lstm.json`, so with a 2048-sample buffer, which settles it. Identical to `expected_lstm_unsettled_prewarmed.json`. |
+| `expected_lstm_unsettled_no_rate_buffer_64.json` | The same on the first 64 samples of `input_lstm.json`, so with a 64-sample buffer, which does not settle it. NAM Core's own starting state at that buffer size, and the known difference from nam-rs. |
 | `condition_dsp_lstm.nam`        | `condition_dsp_mono.nam` with its nested `condition_dsp` swapped for `reference_lstm.nam` (`make_prewarm_fixtures.py`): the one shape whose prewarm length (24010) exceeds its receptive field. |
 | `expected_condition_dsp_lstm_prewarmed.json` | NAMCore v0.6.0 prewarmed oracle output for `condition_dsp_lstm.nam` on `input_lstm.json`. |
 | `expected_conv_head_zero_init.json`, `expected_post_stack_head_zero_init.json`, `expected_lstm_unsettled_zero_init.json` | NAMCore v0.6.0 oracle output with prewarm **off** (`NAM_ORACLE_ZERO_INIT=1`) on existing inputs (`make_prewarm_fixtures.py`). Reference for the opt-out, `Model::from_nam_without_prewarm`, from the first sample. |
@@ -91,6 +94,45 @@ reset at another rate than the file's, and refuses a reset at an unknown one, so
 oracle needs the rate to run at. The harness resets a model at the rate its file gives,
 which is unknown (-1) for a file that gives none, and the reset throws. NAM Core itself
 loads such a file, as nam-rs does.
+
+## An LSTM that states no sample rate
+
+NAM Core prewarms an LSTM for half a second at the rate its file states. For a file
+that states none it holds the rate as unknown (`-1`), and `GetPrewarmSamples()` comes
+out as 1 (`NAM/lstm.cpp`). `DSP::prewarm` then pushes silence a whole buffer at a time,
+of the size the host gave `Reset`, until it has covered that count (`NAM/dsp.cpp`). So
+such a model gets exactly one buffer of silence, and the state it starts from depends
+on the host's buffer size. NAM Core's LSTM does not restore its initial state on
+`Reset` either, so a second `Reset` pushes a second buffer on top of the first.
+
+nam-rs is never told a buffer size. It takes the unknown rate as 48 kHz and pushes
+24000 samples, which is the state NAM Core reaches once it has pushed enough. Measured
+on the oracle with `lstm_unsettled_no_rate.nam`, which comes to rest in about 1350
+samples of silence, against the parity bounds:
+
+| NAM Core's buffer | Silence it pushes | NAM Core against its own settled output | nam-rs against NAM Core |
+|---:|---:|---|---|
+| 1 | 1 | worst sample `5.6e-1`, outside | `5.6e-1`, outside |
+| 64 | 64 | `3.5e-1`, outside | `3.5e-1`, outside |
+| 256 | 256 | `4.2e-2`, outside | `4.2e-2`, outside |
+| 512 | 512 | `2.4e-3`, outside | `2.4e-3`, outside |
+| 1024 | 1024 | `7.9e-6`, within | `7.9e-6`, within |
+| 2048 | 2048 | identical | `1.2e-7`, within |
+
+Pushing the single sample NAM Core reports would match it at a buffer size of 1 and at
+no other: it is `2.2e-1` off at 64 and `5.6e-1` off at 2048. A model built with
+`Model::from_nam_without_prewarm` and given one buffer of silence matches NAM Core at
+every one of these sizes, to `1.5e-7`. An LSTM as the trainer exports it starts
+settled, and there either count is within the bounds of NAM Core (the two stock LSTM
+fixtures with the key removed, at buffers of 1, 64 and 2048).
+
+The oracle harness resets with a buffer as long as its input, so the length of the
+input sets the row. The two committed outputs are the 2048 row, which
+`from_nam_lstm_stating_no_sample_rate_matches_a_settled_namcore_from_sample_zero`
+holds nam-rs to from the first sample, and the 64 row, which
+`namcore_pushes_one_host_buffer_through_an_lstm_stating_no_sample_rate` pins as the
+difference. `"sample_rate": -1` is NAM Core's own value for an unknown rate, and it
+runs such a file as one with no key.
 
 ## LSTM fixtures
 

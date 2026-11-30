@@ -294,6 +294,121 @@ fn from_nam_lstm_matches_namcore_oracle_from_sample_zero() {
     }
 }
 
+/// `from_nam` on `nam`, which is `lstm_unsettled_no_rate.nam` under some spelling of
+/// "no sample rate", against NAM Core's settled output for that file.
+fn assert_matches_settled_namcore_from_sample_zero(what: &str, nam: &NamModel) {
+    let input = load_samples("input_lstm.json");
+    let want = load_samples("expected_lstm_unsettled_no_rate_prewarmed.json");
+
+    let mut model = Model::from_nam(nam).expect("build lstm");
+    let diff = common::diff(&run(&mut model, &input), &want);
+    eprintln!("lstm_unsettled_no_rate.nam, {what}: from_nam vs NAM Core: {diff}");
+    assert!(diff.within_bounds(), "{what}: {diff}");
+    assert!(
+        diff.max_err <= TOLERANCE,
+        "{what}: from_nam max error {} > {TOLERANCE} (all samples)",
+        diff.max_err
+    );
+
+    // The fixture can tell a settled model from one that is not: from the initial
+    // state stored in the file the output is far off.
+    let mut cold = Model::from_nam_without_prewarm(nam).expect("build lstm");
+    let cold_err = max_err(&run(&mut cold, &input), &want);
+    assert!(
+        cold_err > 100.0 * TOLERANCE,
+        "{what}: expected a startup transient without prewarm, got {cold_err}"
+    );
+}
+
+/// An LSTM whose file states no `sample_rate`, against a NAM Core that has settled.
+///
+/// NAM Core does not know such a file's rate, so its `GetPrewarmSamples()` is 1, and
+/// since it pushes silence in whole buffers the model gets one buffer of it, of
+/// whatever size the host resets with. This crate is never told a buffer size. It
+/// takes the unknown rate as 48 kHz and pushes half a second, which settles the
+/// model.
+///
+/// `expected_lstm_unsettled_no_rate_prewarmed.json` is NAM Core reset with a
+/// 2048-sample buffer: the oracle harness resets with the length of its input. That
+/// is long enough to settle `lstm_unsettled_no_rate.nam`, so NAM Core's output is,
+/// value for value, what it gives for the same model stating 48 kHz, and `from_nam`
+/// matches it from the first sample. The next test is the case where NAM Core's
+/// buffer is too short for that.
+#[test]
+fn from_nam_lstm_stating_no_sample_rate_matches_a_settled_namcore_from_sample_zero() {
+    assert_eq!(
+        load_samples("expected_lstm_unsettled_no_rate_prewarmed.json"),
+        load_samples("expected_lstm_unsettled_prewarmed.json"),
+        "settled, NAM Core gives what it gives for the file that states 48 kHz"
+    );
+
+    let nam = parse("lstm_unsettled_no_rate.nam");
+    assert_eq!(nam.sample_rate, None);
+    assert_matches_settled_namcore_from_sample_zero("no sample_rate", &nam);
+}
+
+/// The same file where NAM Core has not settled: reset with a 64-sample buffer, as a
+/// host running at that buffer size resets it.
+/// (`expected_lstm_unsettled_no_rate_buffer_64.json` is the oracle on the first 64
+/// samples of the input, and the harness resets with the length of its input.)
+///
+/// This is the known difference from NAM Core. It has pushed one buffer, 64 samples of
+/// silence, through a model that takes about 1350 to come to rest, so it starts 0.35
+/// away from its own settled output, and `from_nam` is that far from it. The
+/// difference is in the starting state and nowhere else: push NAM Core's 64 samples
+/// through a model built without prewarm and the two agree. Pushing the 1 sample
+/// that NAM Core's `GetPrewarmSamples()` reports does not get there either.
+#[test]
+fn namcore_pushes_one_host_buffer_through_an_lstm_stating_no_sample_rate() {
+    const BUFFER: usize = 64;
+    let nam = parse("lstm_unsettled_no_rate.nam");
+    let input = &load_samples("input_lstm.json")[..BUFFER];
+    let want = load_samples("expected_lstm_unsettled_no_rate_buffer_64.json");
+    assert_eq!(want.len(), BUFFER);
+
+    // The file's initial state, then `silence` samples of silence, then the input.
+    let after_silence = |silence: usize| {
+        let mut model = Model::from_nam_without_prewarm(&nam).expect("build lstm");
+        run(&mut model, &vec![0.0; silence]);
+        run(&mut model, input)
+    };
+
+    // What NAM Core did: one buffer.
+    let diff = common::diff(&after_silence(BUFFER), &want);
+    eprintln!("after one {BUFFER}-sample buffer of silence vs NAM Core: {diff}");
+    assert!(diff.within_bounds(), "one buffer of silence: {diff}");
+    assert!(
+        diff.max_err <= TOLERANCE,
+        "one buffer of silence: max error {} > {TOLERANCE}",
+        diff.max_err
+    );
+
+    // Not the single sample it reports.
+    let diff = common::diff(&after_silence(1), &want);
+    eprintln!("after 1 sample of silence vs NAM Core: {diff}");
+    assert!(
+        !diff.within_bounds(),
+        "1 sample of silence should not reproduce a 64-sample buffer: {diff}"
+    );
+
+    // And not the settled model `from_nam` returns: NAM Core is not settled here.
+    let mut settled = Model::from_nam(&nam).expect("build lstm");
+    let got = run(&mut settled, input);
+    let diff = common::diff(&got, &want);
+    eprintln!("from_nam vs NAM Core at a {BUFFER}-sample buffer: {diff}");
+    assert!(
+        !diff.within_bounds(),
+        "NAM Core is not expected to have settled after {BUFFER} samples: {diff}"
+    );
+    // The same samples do match NAM Core once its buffer is long enough.
+    let settled_want = load_samples("expected_lstm_unsettled_no_rate_prewarmed.json");
+    common::assert_parity(
+        "from_nam vs a settled NAM Core",
+        &got,
+        &settled_want[..BUFFER],
+    );
+}
+
 /// A WaveNet conditioned by an LSTM: the one case where the prewarm length is longer
 /// than the receptive field, because NAM Core gives the nested LSTM its half second.
 /// (The exact count is pinned against NAMCore in `prewarm_samples_match_namcore`.)
@@ -769,8 +884,18 @@ fn raw_constructors_plus_prewarm_equal_from_nam() {
 // The prewarm length.
 // ---------------------------------------------------------------------------
 
+/// Where `prewarm_samples()` is knowingly not NAM Core's `GetPrewarmSamples()`, as
+/// (key in `prewarm_samples.json`, what this crate reports).
+///
+/// An LSTM whose file states no `sample_rate`: NAM Core reports 1, and pushes one
+/// buffer of the host's size, which settles the model only if that buffer is long
+/// enough. This crate reports, and pushes, the half second it gives a 48 kHz file.
+/// See `namcore_pushes_one_host_buffer_through_an_lstm_stating_no_sample_rate`.
+const PREWARM_LENGTH_DIFFERENCES: [(&str, usize); 1] = [("lstm_unsettled_no_rate.nam", 24_000)];
+
 /// `prewarm_samples()` equals NAMCore's `GetPrewarmSamples()` for every fixture model,
-/// and for each container submodel once selected.
+/// and for each container submodel once selected, but for the differences listed in
+/// `PREWARM_LENGTH_DIFFERENCES`.
 #[test]
 fn prewarm_samples_match_namcore() {
     let raw = std::fs::read_to_string(fixture("prewarm_samples.json"))
@@ -778,7 +903,25 @@ fn prewarm_samples_match_namcore() {
     let counts: BTreeMap<String, usize> = serde_json::from_str(&raw).expect("parse counts");
     assert!(!counts.is_empty());
 
+    for (key, ours) in PREWARM_LENGTH_DIFFERENCES {
+        let namcore = *counts
+            .get(key)
+            .unwrap_or_else(|| panic!("{key}: listed as a difference, not in the fixture"));
+        assert_ne!(
+            namcore, ours,
+            "{key}: NAM Core now reports the same count, so the exception can go"
+        );
+        assert_eq!(
+            build(key).prewarm_samples(),
+            ours,
+            "{key}: prewarm_samples() (NAM Core reports {namcore})"
+        );
+    }
+
     for (key, &want) in &counts {
+        if PREWARM_LENGTH_DIFFERENCES.iter().any(|(k, _)| k == key) {
+            continue;
+        }
         let (file, submodel) = match key.split_once('#') {
             Some((file, index)) => (file, Some(index.parse::<usize>().expect("submodel index"))),
             None => (key.as_str(), None),

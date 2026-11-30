@@ -25,7 +25,9 @@ pub enum Error {
 
     /// A `.nam` config uses a feature this crate does not yet implement (e.g.
     /// multi-channel input, a post-stack head with more than one output channel,
-    /// mixed gating modes within one layer array, or an empty container).
+    /// mixed gating modes within one layer array, or an empty container), or its
+    /// parts do not fit together (e.g. a layer array whose `input_size` is not the
+    /// channel count of the array before it, or a convolution with no channels).
     /// Rejected explicitly rather than silently mis-run — see the crate-level
     /// docs for the full list of supported and rejected features.
     #[error("unsupported model feature: {0}")]

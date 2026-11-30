@@ -1,0 +1,438 @@
+//! Crafted `.nam` files that used to panic, abort the process on a failed allocation,
+//! or stall the loader. Each now has to come back from the loader as an `Err`.
+//!
+//! What they share is a number the weight count does not pin down, so that a file can
+//! carry exactly the weights its config asks for and still be nonsense: a dilation;
+//! the kernel of a convolution that has no channels, and so no weights; an LSTM's
+//! layer count; an `input_size` or `condition_size` that is not what the model feeds
+//! that array. (Issue #72, and the review of its fix.)
+//!
+//! These are the cases found so far, each pinned. They are not a proof that there are
+//! no others.
+//!
+//! Every case here returns before anything large is allocated. That is the point:
+//! on the unfixed code several of them kill the whole test process.
+
+// The planted sizes do not fit a 32-bit `usize`; there the parser refuses them first.
+#![cfg(target_pointer_width = "64")]
+
+use std::path::Path;
+
+use nam_rs::{Error, Lstm, Model, NamModel, WaveNet};
+use serde_json::{json, Value};
+
+fn fixture(name: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {name}: {e}"));
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {name}: {e}"))
+}
+
+fn parse(file: &Value) -> NamModel {
+    NamModel::from_json_str(&file.to_string()).expect("the crafted file still parses")
+}
+
+/// `reference_standard.nam` with its first dilation replaced, as in issue #72.
+fn standard_with_first_dilation(dilation: u64) -> NamModel {
+    let mut file = fixture("reference_standard.nam");
+    file["config"]["layers"][0]["dilations"][0] = json!(dilation);
+    parse(&file)
+}
+
+/// Every way of building a model from `model` must refuse it as too large.
+fn assert_too_large(model: &NamModel, what: &str) {
+    assert!(
+        matches!(Model::from_nam(model), Err(Error::ConfigTooLarge)),
+        "{what}: Model::from_nam"
+    );
+    assert!(
+        matches!(
+            Model::from_nam_without_prewarm(model),
+            Err(Error::ConfigTooLarge)
+        ),
+        "{what}: Model::from_nam_without_prewarm"
+    );
+}
+
+#[test]
+fn a_dilation_that_overflows_usize_is_too_large_not_a_panic() {
+    // Was: panic "conv history overflows usize". `2^63` overflows the history
+    // length itself, `2^62` the buffer that holds it.
+    for shift in [63, 62] {
+        let model = standard_with_first_dilation(1 << shift);
+        assert_too_large(&model, &format!("dilation 2^{shift}"));
+        assert!(
+            matches!(WaveNet::new(&model), Err(Error::ConfigTooLarge)),
+            "dilation 2^{shift}: WaveNet::new"
+        );
+    }
+}
+
+#[test]
+fn a_dilation_that_would_allocate_terabytes_is_too_large_not_an_abort() {
+    // Was: "memory allocation of 281474976710656 bytes failed" and SIGABRT. Nothing
+    // overflows here, so only a ceiling catches it.
+    let model = standard_with_first_dilation(1 << 40);
+    assert_too_large(&model, "dilation 2^40");
+    assert!(matches!(WaveNet::new(&model), Err(Error::ConfigTooLarge)));
+}
+
+#[test]
+fn an_oversized_dilation_in_a_nested_condition_dsp_is_too_large() {
+    for shift in [63, 62, 40] {
+        let mut file = fixture("condition_dsp_mono.nam");
+        file["config"]["condition_dsp"]["config"]["layers"][0]["dilations"][0] =
+            json!(1_u64 << shift);
+        assert_too_large(&parse(&file), &format!("nested dilation 2^{shift}"));
+    }
+}
+
+#[test]
+fn an_oversized_dilation_in_a_container_submodel_is_too_large() {
+    for shift in [63, 62, 40] {
+        // Submodel 1 is a WaveNet; submodel 0, an LSTM, is built before it.
+        let mut file = fixture("slimmable_container.nam");
+        file["config"]["submodels"][1]["model"]["config"]["layers"][0]["dilations"][0] =
+            json!(1_u64 << shift);
+        assert_too_large(&parse(&file), &format!("submodel dilation 2^{shift}"));
+    }
+}
+
+/// A one-layer, one-channel WaveNet (7 weights) with a post-stack head on top.
+fn tiny_with_post_stack_head(head: Value, weights: usize) -> NamModel {
+    parse(&json!({
+        "version": "0.6.0",
+        "architecture": "WaveNet",
+        "config": {
+            "layers": [{
+                "input_size": 1, "condition_size": 1, "channels": 1, "head_size": 1,
+                "kernel_size": 1, "dilations": [1], "activation": "ReLU",
+                "gated": false, "head_bias": false
+            }],
+            "head": head,
+            "head_scale": 1.0
+        },
+        "weights": vec![0.0; weights]
+    }))
+}
+
+/// Every way of building a model from `model` must refuse it as malformed.
+fn assert_unsupported(model: &NamModel, what: &str) {
+    for (how, built) in [
+        ("Model::from_nam", Model::from_nam(model).err()),
+        (
+            "Model::from_nam_without_prewarm",
+            Model::from_nam_without_prewarm(model).err(),
+        ),
+    ] {
+        assert!(
+            matches!(built, Some(Error::UnsupportedFeature(_))),
+            "{what}: {how} gave {built:?}"
+        );
+    }
+}
+
+/// `file` with as many weights as the loader says its config needs, nested models
+/// included, so a file is refused (or not) for its shape and never for a miscount.
+fn with_the_weights_it_asks_for(mut file: Value) -> NamModel {
+    fn fill(file: &mut Value) {
+        if let Some(nested) = file["config"].get_mut("condition_dsp") {
+            fill(nested);
+        }
+        if let Some(submodels) = file["config"]
+            .get_mut("submodels")
+            .and_then(Value::as_array_mut)
+        {
+            submodels.iter_mut().for_each(|s| fill(&mut s["model"]));
+        }
+        if let Err(Error::WeightCountMismatch { expected, .. }) =
+            Model::from_nam_without_prewarm(&parse(file))
+        {
+            file["weights"] = json!(vec![0.1; expected]);
+        }
+    }
+    fill(&mut file);
+    parse(&file)
+}
+
+/// One layer-array in the original (A1) form: two layers of kernel 3.
+fn array(input_size: u64, condition_size: u64, channels: u64, head_size: u64) -> Value {
+    json!({
+        "input_size": input_size, "condition_size": condition_size,
+        "channels": channels, "head_size": head_size,
+        "kernel_size": 3, "dilations": [1, 2], "activation": "Tanh",
+        "gated": false, "head_bias": false
+    })
+}
+
+fn wavenet(layers: Vec<Value>) -> Value {
+    json!({
+        "version": "0.5.4",
+        "architecture": "WaveNet",
+        "config": { "layers": layers, "head": null, "head_scale": 0.5 },
+        "weights": []
+    })
+}
+
+#[test]
+fn layer_arrays_that_do_not_fit_together_are_an_error_not_a_panic() {
+    // The weight count takes each array's `input_size` and `condition_size` at its
+    // word, so a file can carry exactly the weights its config asks for and still
+    // describe arrays that cannot be wired up: an array reads the channels of the one
+    // before it (the first reads the mono input), and with no `condition_dsp` the
+    // conditioning is the mono input too. NAM Core checks none of this either and
+    // hands the mismatched matrices to Eigen.
+    //
+    // Was, variously: a failed `debug_assert`, "range end index 3 out of range for
+    // slice of length 2", or (in release) a model that loads and reads the wrong rows.
+    let two = |input_size: u64, condition_size: u64| {
+        wavenet(vec![
+            array(1, 1, 2, 2),
+            array(input_size, condition_size, 2, 1),
+        ])
+    };
+    let nested_in = |nested: Value| {
+        let mut outer = wavenet(vec![array(1, 1, 1, 1)]);
+        outer["config"]["condition_dsp"] = nested;
+        outer
+    };
+    let cases = [
+        (
+            "condition_size 2, mono conditioning",
+            wavenet(vec![array(1, 2, 1, 1)]),
+        ),
+        ("condition_size 0", wavenet(vec![array(1, 0, 1, 1)])),
+        ("first array input_size 3", wavenet(vec![array(3, 1, 1, 1)])),
+        ("first array input_size 0", wavenet(vec![array(0, 1, 1, 1)])),
+        ("channels 2 then input_size 5", two(5, 1)),
+        ("channels 2 then input_size 1", two(1, 1)),
+        ("channels 2 then input_size 0", two(0, 1)),
+        ("second array condition_size 3", two(2, 3)),
+        (
+            "nested condition_dsp, input_size 3",
+            nested_in(wavenet(vec![array(3, 1, 1, 1)])),
+        ),
+        (
+            "nested condition_dsp, condition_size 2",
+            nested_in(wavenet(vec![array(1, 2, 1, 1)])),
+        ),
+    ];
+    for (what, file) in cases {
+        let model = with_the_weights_it_asks_for(file);
+        assert_unsupported(&model, what);
+    }
+
+    // The control: the same two arrays, wired up correctly, load and run.
+    let model = with_the_weights_it_asks_for(two(2, 1));
+    let mut built = Model::from_nam(&model).expect("arrays that fit together load");
+    let mut buf = [0.25_f32; 300];
+    built.process_buffer(&mut buf);
+    assert!(buf.iter().all(|y| y.is_finite()));
+}
+
+#[test]
+fn a_head_conv_with_no_channels_is_an_error_whatever_its_kernel() {
+    // A post-stack head with zero hidden channels: its first conv is `1 -> 0` and its
+    // second `0 -> 1`. Neither has weights whatever its kernel size, so the weight
+    // count leaves both kernels free. The first still keeps `kernel - 1` samples of
+    // input history; the second still walks its taps for every sample.
+    // Was: "memory allocation of 8796093022200 bytes failed", SIGABRT.
+    for kernel in [3, 1 << 17, 1 << 40, 1_u64 << 63] {
+        for kernel_sizes in [json!([kernel, 1]), json!([1, kernel])] {
+            let head = json!({
+                "channels": 0, "out_channels": 1,
+                "kernel_sizes": kernel_sizes, "activation": "ReLU"
+            });
+            // 7 for the array, 1 bias for the head's last conv, 1 head_scale.
+            let model = tiny_with_post_stack_head(head, 9);
+            assert_unsupported(&model, &format!("head kernels {kernel_sizes}"));
+        }
+    }
+
+    // A one-conv head has no hidden channels to speak of, so the unused field can
+    // say anything.
+    let head = json!({
+        "channels": 0, "out_channels": 1, "kernel_sizes": [3], "activation": "ReLU"
+    });
+    // 7 for the array, 3 + 1 for the conv, 1 head_scale.
+    let model = tiny_with_post_stack_head(head, 12);
+    assert!(Model::from_nam(&model).is_ok());
+}
+
+/// A one-layer WaveNet whose `head1x1` is active with no output channels, which
+/// leaves the array's head rechannel, `0 -> head_size`, without weights. So the
+/// weight count is 7 whatever the head's size and kernel: rechannel 1, conv 1 + 1,
+/// mixin 1, layer 1x1 1 + 1, head_scale 1.
+fn tiny_with_empty_head1x1(head_size: u64, head_kernel: u64) -> Value {
+    json!({
+        "version": "0.7.0",
+        "architecture": "WaveNet",
+        "config": {
+            "layers": [{
+                "input_size": 1, "condition_size": 1, "channels": 1,
+                "kernel_size": 1, "dilations": [1], "activation": "ReLU",
+                "head1x1": {"active": true, "out_channels": 0},
+                "head": {"out_channels": head_size, "kernel_size": head_kernel, "bias": false}
+            }],
+            "head": null,
+            "head_scale": 1.0
+        },
+        "weights": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]
+    })
+}
+
+#[test]
+fn an_array_head_with_no_input_channels_is_an_error_not_a_stall() {
+    // The head rechannel has no weights, so its kernel is free, and it keeps no
+    // history either, so only the receptive-field ceiling saw it. The file loaded,
+    // and every sample of the prewarm then walked all the taps of a conv that reads
+    // nothing: seconds in a debug build at 2^17, growing with the square.
+    for kernel in [3, 1 << 15, 1 << 17, 1 << 20] {
+        let model = parse(&tiny_with_empty_head1x1(1, kernel));
+        assert_unsupported(&model, &format!("head kernel {kernel}"));
+    }
+}
+
+#[test]
+fn an_array_head_with_no_input_channels_cannot_free_its_width_either() {
+    // The same weightless head rechannel leaves `head_size` free as well. A nested
+    // `condition_dsp` may have any number of output channels, so this reached the
+    // per-channel scratch buffers unchecked.
+    // Was: "memory allocation of 4398046511104 bytes failed", SIGABRT.
+    // The nested model was built, and the process killed, before the outer model's
+    // weights were looked at, so the outer file needs none.
+    let mut outer = wavenet(vec![array(1, 1 << 40, 1, 1)]);
+    outer["config"]["condition_dsp"] = tiny_with_empty_head1x1(1 << 40, 1);
+    assert_unsupported(&parse(&outer), "nested head_size 2^40");
+}
+
+#[test]
+fn a_film_on_a_head1x1_that_is_not_there_is_an_error_not_a_panic() {
+    // `head1x1_post_film` conditions the output of the head 1x1. With that 1x1
+    // inactive, the weight count sized the FiLM from `head1x1.out_channels` and the
+    // layer sized it from `channels`. Where the two differed, the conv constructor
+    // panicked: "grouped conv weight count". NAM Core refuses the pairing outright,
+    // whatever the widths ("Do not use post-head 1x1 FiLM if there is no head 1x1").
+    let file = |head1x1: Value| {
+        json!({
+            "version": "0.7.0",
+            "architecture": "WaveNet",
+            "config": {
+                "layers": [{
+                    "input_size": 1, "condition_size": 1, "channels": 2,
+                    "kernel_size": 2, "dilations": [1], "activation": "Tanh",
+                    "head": {"out_channels": 1, "kernel_size": 1, "bias": false},
+                    "head1x1": head1x1,
+                    "head1x1_post_film": {"active": true, "shift": true, "groups": 1}
+                }],
+                "head": null,
+                "head_scale": 1.0
+            },
+            "weights": []
+        })
+    };
+    for head1x1 in [
+        json!({"active": false, "out_channels": 1}), // the panic: 1 != channels
+        json!({"active": false, "out_channels": 2}),
+        json!({"active": false}),
+    ] {
+        let model = with_the_weights_it_asks_for(file(head1x1.clone()));
+        assert_unsupported(&model, &format!("head1x1 {head1x1}"));
+    }
+
+    // With the 1x1 there, the FiLM has something to condition.
+    let model = with_the_weights_it_asks_for(file(json!({"active": true, "out_channels": 1})));
+    let mut built = Model::from_nam(&model).expect("a FiLM on an active head1x1 loads");
+    let mut buf = [0.25_f32; 64];
+    built.process_buffer(&mut buf);
+    assert!(buf.iter().all(|y| y.is_finite()));
+}
+
+#[test]
+fn a_zero_kernel_on_a_head_conv_is_an_error_not_a_panic() {
+    // Was: `kernel - 1` underflowing in the conv constructor.
+    let head = json!({
+        "channels": 1, "out_channels": 1, "kernel_sizes": [0], "activation": "ReLU"
+    });
+    let model = tiny_with_post_stack_head(head, 9);
+    assert!(matches!(
+        Model::from_nam(&model),
+        Err(Error::UnsupportedFeature(_))
+    ));
+}
+
+fn lstm(hidden_size: u64, num_layers: u64, weights: usize) -> NamModel {
+    parse(&json!({
+        "version": "0.5.4",
+        "architecture": "LSTM",
+        "config": { "input_size": 1, "hidden_size": hidden_size, "num_layers": num_layers },
+        "weights": vec![0.5; weights]
+    }))
+}
+
+#[test]
+fn an_lstm_with_weightless_layers_is_an_error_not_an_abort() {
+    // With `hidden_size` 0 a layer has no weights, so the weight count says nothing
+    // about `num_layers`, which then sized an allocation. Was: a loop over every
+    // claimed layer, then "memory allocation of 68719476736 bytes failed", SIGABRT.
+    for num_layers in [1, 1 << 28, 1 << 40, u64::MAX] {
+        let model = lstm(0, num_layers, 1);
+        assert!(
+            matches!(Lstm::new(&model), Err(Error::UnsupportedFeature(_))),
+            "num_layers {num_layers}: Lstm::new"
+        );
+        assert!(
+            matches!(Model::from_nam(&model), Err(Error::UnsupportedFeature(_))),
+            "num_layers {num_layers}: Model::from_nam"
+        );
+    }
+}
+
+#[test]
+fn an_lstm_layer_count_the_weights_cannot_back_is_an_error_not_a_hang() {
+    // Was: the weight count walked the layers one at a time, so a huge `num_layers`
+    // kept the loader busy for as long as that took (2^62 layers: for ever).
+    assert!(matches!(
+        Model::from_nam(&lstm(1, 1 << 40, 16)),
+        Err(Error::WeightCountMismatch { .. })
+    ));
+    for num_layers in [1 << 62, u64::MAX] {
+        assert!(
+            matches!(
+                Model::from_nam(&lstm(1, num_layers, 16)),
+                Err(Error::ConfigTooLarge)
+            ),
+            "num_layers {num_layers}"
+        );
+    }
+}
+
+#[test]
+fn every_committed_fixture_still_loads() {
+    // The ceilings must sit far above every real model, and the wiring checks must
+    // pass every shape NAM Core runs. `wavenet_a2_feature_test.nam` is the one fixture
+    // that does not load at all (see `tests/parser.rs`); it must keep failing for its
+    // own reason, mixed gating modes, and not for any of the checks tested here.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(dir).expect("read tests/fixtures") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("nam") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        let built = Model::from_nam(&parse(&fixture(&name)));
+        if name == "wavenet_a2_feature_test.nam" {
+            assert!(
+                matches!(&built, Err(Error::UnsupportedFeature(why)) if why.contains("gating")),
+                "{name}: {:?}",
+                built.err()
+            );
+        } else {
+            assert!(built.is_ok(), "{name}: {:?}", built.err());
+        }
+        seen += 1;
+    }
+    assert!(seen >= 20, "only {seen} fixtures found");
+}

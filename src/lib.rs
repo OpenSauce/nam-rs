@@ -111,9 +111,11 @@
 //! - Activations outside the implemented set
 //!
 //! Structurally inconsistent files are rejected at load too, rather than surfacing
-//! later: a conditioning width that disagrees with the `condition_dsp` output, grouped
-//! convolutions whose channel counts are not divisible by the group count, a container
-//! with no submodels, and similar.
+//! later: a conditioning width that disagrees with the `condition_dsp` output (or,
+//! with no `condition_dsp`, with the mono input), a layer array whose `input_size` is
+//! not the channel count of the array before it, a convolution or LSTM with no
+//! channels, grouped convolutions whose channel counts are not divisible by the group
+//! count, a container with no submodels, and similar.
 //!
 //! So is a file that describes a model far larger than any real one. A WaveNet whose
 //! dilations add up to an enormous receptive field, for instance, fails with

@@ -150,9 +150,10 @@ impl WaveNet {
     /// Build a runnable model from a parsed `.nam` file.
     ///
     /// All allocation happens here. Fails if the architecture is unsupported, an
-    /// activation is unknown, or the flat weight blob does not match the config. Fails
-    /// with [`Error::ConfigTooLarge`], before allocating, if the receptive field or
-    /// the convolution history the config asks for is implausibly large.
+    /// activation is unknown, the layer-arrays do not fit together, or the flat
+    /// weight blob does not match the config. Fails with [`Error::ConfigTooLarge`],
+    /// before allocating, if the receptive field or the convolution history the
+    /// config asks for is implausibly large.
     ///
     /// This is the raw constructor: the model starts from zero-filled history and is
     /// **not** prewarmed, so its first [`receptive_field`](Self::receptive_field)
@@ -186,6 +187,7 @@ impl WaveNet {
         };
 
         check_unsupported_features(cfg)?;
+        check_wiring(cfg)?;
 
         // Bound the sizes the weight count cannot, before anything is allocated: a
         // dilation costs no weights, so `expected_weight_count` lets any through.
@@ -221,24 +223,27 @@ impl WaveNet {
             None => None,
         };
 
-        // Conditioning width: the condition_dsp's output-channel count (else mono).
-        // NAMCore-parity validation (model.cpp ~line 594): every array's
-        // `condition_size` must match the condition_dsp's output channels, else the
-        // mixin conv would read the wrong number of conditioning rows. This is a
-        // build-time check (off the audio thread), mirroring NAMCore's assert.
+        // Conditioning width: the condition_dsp's output-channel count, else the
+        // model's own input, which is mono. Every array's `condition_size` must match
+        // it, or the mixin conv (and any FiLM) would read the wrong number of
+        // conditioning rows. With a condition_dsp this mirrors NAMCore's check
+        // (model.cpp, the `WaveNet` constructor). Without one NAMCore checks nothing:
+        // its conditioning is then `in_channels` rows wide (`_get_condition_dim`) and
+        // a mismatch goes to Eigen unchecked, so there is no shape to stay compatible
+        // with. A build-time check, off the audio thread.
         let cond_out_ch = condition_dsp
             .as_ref()
             .map_or(1, |m| m.num_output_channels());
-        if let Some(cdsp) = &condition_dsp {
-            let n_out = cdsp.num_output_channels();
-            for (i, la) in cfg.layers.iter().enumerate() {
-                if la.condition_size != n_out {
-                    return Err(Error::UnsupportedFeature(format!(
-                        "condition_size of layer-array {i} ({}) != condition_dsp output \
-                         channels ({n_out})",
-                        la.condition_size
-                    )));
-                }
+        for (i, la) in cfg.layers.iter().enumerate() {
+            if la.condition_size != cond_out_ch {
+                let conditioning = match &condition_dsp {
+                    Some(_) => "condition_dsp output channels",
+                    None => "the mono input that is the conditioning without a condition_dsp",
+                };
+                return Err(Error::UnsupportedFeature(format!(
+                    "condition_size of layer-array {i} ({}) != {conditioning} ({cond_out_ch})",
+                    la.condition_size
+                )));
             }
         }
 
@@ -737,18 +742,69 @@ fn check_unsupported_features(cfg: &WaveNetConfig) -> Result<(), Error> {
     Ok(())
 }
 
-/// Every convolution in `cfg` that can reach back past the current sample, as
-/// `(in_channels, kernel, dilation)`: each layer's dilated conv, each array's
-/// (possibly multi-tap) head rechannel, and the post-stack head's chain. These are
-/// the convs that keep input history, `in_channels` rows of it each; every other
-/// conv in a WaveNet is a 1x1. The nested `condition_dsp` is a model of its own and
-/// is not walked here.
+/// Reject a config whose parts are not wired to anything, with
+/// [`Error::UnsupportedFeature`]. The weight count cannot catch these: it takes each
+/// width in the config at its word, so a file can carry exactly the weights its
+/// config asks for and still not fit together.
+///
+/// - **The input chain.** The first array reads the model's input (mono, by
+///   [`check_unsupported_features`]) and every later one reads the `channels` rows
+///   the array before it puts out, so each `input_size` has to say so. Otherwise the
+///   rechannel conv reads rows that are not there. NAMCore does not check this (its
+///   `LayerArray::Process` hands the mismatched matrices to Eigen), so no file it
+///   runs correctly is refused here. The matching check on `condition_size` is in
+///   [`WaveNet::new`], which knows the conditioning width.
+/// - **A FiLM on the head 1×1's output with no head 1×1.** NAMCore refuses the
+///   pairing ("Do not use post-head 1x1 FiLM if there is no head 1x1"). Here the
+///   FiLM's weights would be counted against a `head1x1.out_channels` that the
+///   inactive 1×1 never applies, and the layer would then size the FiLM differently.
+fn check_wiring(cfg: &WaveNetConfig) -> Result<(), Error> {
+    let mut fed = cfg.in_channels;
+    for (i, la) in cfg.layers.iter().enumerate() {
+        if la.head1x1_post_film.active && !la.head1x1.active {
+            return Err(Error::UnsupportedFeature(format!(
+                "layer-array {i} has a head1x1_post_film but no active head1x1"
+            )));
+        }
+        if la.input_size != fed {
+            let source = match i {
+                0 => "the model's input channels".to_string(),
+                _ => format!("channels of layer-array {}", i - 1),
+            };
+            return Err(Error::UnsupportedFeature(format!(
+                "input_size of layer-array {i} ({}) != {source} ({fed})",
+                la.input_size
+            )));
+        }
+        fed = la.channels;
+    }
+    Ok(())
+}
+
+/// A convolution with taps to place, as its config describes it.
+struct TappedConv {
+    in_ch: usize,
+    out_ch: usize,
+    kernel: usize,
+    dilation: usize,
+}
+
+/// Every convolution in `cfg` that can reach back past the current sample: each
+/// layer's dilated conv, each array's (possibly multi-tap) head rechannel, and the
+/// post-stack head's chain. These are the convs that keep input history, `in_ch`
+/// rows of it each; every other conv in a WaveNet is a 1x1. The nested
+/// `condition_dsp` is a model of its own and is not walked here.
 ///
 /// Both size checks, [`receptive_field`] and [`history_floats`], read the config
 /// through this, so they cannot disagree about which convs there are.
-fn history_convs(cfg: &WaveNetConfig) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+fn history_convs(cfg: &WaveNetConfig) -> impl Iterator<Item = TappedConv> + '_ {
     let arrays = cfg.layers.iter().flat_map(|la| {
-        // The head rechannel reads the head accumulator, as in `array_weight_count`.
+        // As in `array_weight_count`: the dilated conv puts out both halves of a
+        // gate, and the head rechannel reads the head accumulator.
+        let mid = match la.gating_mode() {
+            GatingMode::None => la.bottleneck,
+            _ => la.bottleneck.saturating_mul(2),
+        };
         let head_in = if la.head1x1.active {
             la.head1x1.out_channels.unwrap_or(la.channels)
         } else {
@@ -756,27 +812,60 @@ fn history_convs(cfg: &WaveNetConfig) -> impl Iterator<Item = (usize, usize, usi
         };
         let layers = la.kernel_sizes.iter().zip(&la.dilations);
         layers
-            .map(move |(&k, &d)| (la.channels, k, d))
-            .chain(std::iter::once((head_in, la.head_kernel_size, 1)))
+            .map(move |(&kernel, &dilation)| TappedConv {
+                in_ch: la.channels,
+                out_ch: mid,
+                kernel,
+                dilation,
+            })
+            .chain(std::iter::once(TappedConv {
+                in_ch: head_in,
+                out_ch: la.head_size,
+                kernel: la.head_kernel_size,
+                dilation: 1,
+            }))
     });
-    // The chain is `in_channels → channels → … → channels → out_channels`, so every
-    // conv but the first reads `channels` rows.
+    // The chain is `in_channels → channels → … → channels → out_channels`: every
+    // conv but the first reads `channels` rows, every one but the last writes them.
     let head_in = cfg.layers.last().map_or(0, |la| la.head_size);
     let head = cfg.post_stack_head.iter().flat_map(move |h| {
+        let last = h.kernel_sizes.len().saturating_sub(1);
         let convs = h.kernel_sizes.iter().enumerate();
-        convs.map(move |(i, &k)| (if i == 0 { head_in } else { h.channels }, k, 1))
+        convs.map(move |(i, &kernel)| TappedConv {
+            in_ch: if i == 0 { head_in } else { h.channels },
+            out_ch: if i == last {
+                h.out_channels
+            } else {
+                h.channels
+            },
+            kernel,
+            dilation: 1,
+        })
     });
     arrays.chain(head)
 }
 
-/// [`history_geometry`] for a conv out of a config, as a `Result`.
-fn conv_history(kernel: usize, dilation: usize) -> Result<(usize, usize), Error> {
-    if kernel == 0 {
+/// [`history_geometry`] for a conv out of a config, as a `Result`: `(hist_len, stride)`.
+///
+/// A conv with no input or no output channels is refused here, whatever its kernel.
+/// It has no weights, so the weight count would leave its kernel size free (and the
+/// width on its other side, such as an array's `head_size`), while it still walks
+/// every tap for every sample and, with input channels, still keeps their history.
+/// With both widths at least 1 a conv has at least `kernel` weights, so the file's
+/// own length bounds the kernel.
+fn conv_history(conv: &TappedConv) -> Result<(usize, usize), Error> {
+    if conv.kernel == 0 {
         return Err(Error::UnsupportedFeature(
             "convolution kernel size must be >= 1".into(),
         ));
     }
-    history_geometry(kernel, dilation).ok_or(Error::ConfigTooLarge)
+    if conv.in_ch == 0 || conv.out_ch == 0 {
+        return Err(Error::UnsupportedFeature(format!(
+            "convolution with no channels ({} in, {} out)",
+            conv.in_ch, conv.out_ch
+        )));
+    }
+    history_geometry(conv.kernel, conv.dilation).ok_or(Error::ConfigTooLarge)
 }
 
 /// Receptive field implied by `config`: per layer `(kernel_size - 1)·dilation`,
@@ -788,8 +877,8 @@ fn conv_history(kernel: usize, dilation: usize) -> Result<(usize, usize), Error>
 /// [`Error::ConfigTooLarge`] if the sum overflows or passes [`MAX_RECEPTIVE_FIELD`].
 fn receptive_field(cfg: &WaveNetConfig, base: usize) -> Result<usize, Error> {
     let mut rf = base;
-    for (_, kernel, dilation) in history_convs(cfg) {
-        let (hist_len, _) = conv_history(kernel, dilation)?;
+    for conv in history_convs(cfg) {
+        let (hist_len, _) = conv_history(&conv)?;
         rf = rf.checked_add(hist_len).ok_or(Error::ConfigTooLarge)?;
     }
     if rf > MAX_RECEPTIVE_FIELD {
@@ -817,9 +906,12 @@ fn history_floats(model: &NamModel) -> Result<usize, Error> {
                 Some(nested) => history_floats(nested)?,
                 None => 0,
             };
-            for (in_ch, kernel, dilation) in history_convs(cfg) {
-                let (_, stride) = conv_history(kernel, dilation)?;
-                let floats = in_ch.checked_mul(stride).ok_or(Error::ConfigTooLarge)?;
+            for conv in history_convs(cfg) {
+                let (_, stride) = conv_history(&conv)?;
+                let floats = conv
+                    .in_ch
+                    .checked_mul(stride)
+                    .ok_or(Error::ConfigTooLarge)?;
                 total = add(total, floats)?;
             }
             Ok(total)
@@ -1955,7 +2047,7 @@ mod tests {
     // ---- Size ceilings: `MAX_RECEPTIVE_FIELD` and `MAX_HISTORY_FLOATS` ----
     //
     // The crafted files of issue #72 (dilations of 2^40 and up) are in
-    // `tests/oversized_config.rs`. These pin where the ceilings sit.
+    // `tests/crafted_files.rs`. These pin where the ceilings sit.
 
     fn parse(file: serde_json::Value) -> NamModel {
         NamModel::from_json_str(&file.to_string()).unwrap()
@@ -2029,6 +2121,44 @@ mod tests {
             WaveNet::new(&with_nested(half)),
             Err(Error::ConfigTooLarge)
         ));
+    }
+
+    /// NAM Core runs `wavenet_a2_feature_test.nam`. This crate refuses it, because its
+    /// nested `condition_dsp` mixes gating modes within an array, and that is found
+    /// before the nested model's wiring is looked at. The wiring and width checks
+    /// must not be a second reason to refuse it: they may only turn away what NAM
+    /// Core cannot run either. So run them here, on both models, by hand.
+    #[test]
+    fn the_wiring_checks_pass_the_namcore_feature_test_model() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wavenet_a2_feature_test.nam");
+        let json = std::fs::read_to_string(path).expect("read fixture");
+        let outer = NamModel::from_json_str(&json).expect("parse fixture");
+        let nested = wavenet_cfg(&outer)
+            .condition_dsp
+            .as_deref()
+            .expect("it has a condition_dsp");
+        assert!(matches!(
+            check_unsupported_features(wavenet_cfg(nested)),
+            Err(Error::UnsupportedFeature(why)) if why.contains("gating")
+        ));
+
+        for model in [&outer, nested] {
+            let cfg = wavenet_cfg(model);
+            check_wiring(cfg).expect("the arrays are wired up");
+            check_history_budget(model).expect("no conv is without channels");
+            receptive_field(cfg, 1).expect("the receptive field is small");
+        }
+        // The conditioning widths: the nested model has no `condition_dsp` of its
+        // own, and the outer one is conditioned on the nested model's 8 head rows.
+        let widths = |model: &NamModel| -> Vec<usize> {
+            let layers = &wavenet_cfg(model).layers;
+            layers.iter().map(|la| la.condition_size).collect()
+        };
+        assert!(widths(nested).iter().all(|&c| c == 1));
+        let nested_out = wavenet_cfg(nested).layers.last().unwrap().head_size;
+        assert_eq!(nested_out, 8);
+        assert!(widths(&outer).iter().all(|&c| c == nested_out));
     }
 
     #[test]

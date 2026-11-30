@@ -15,13 +15,11 @@
 //! use nam_rs::{Model, NamModel};
 //!
 //! // Off the audio thread: parsing, construction and buffers all allocate here.
+//! // The model comes back settled against silence, so the first real block is
+//! // clean; `model.reset()` returns it to this state.
 //! let file = NamModel::from_file("twin_reverb.nam")?;
 //! let mut model = Model::from_nam(&file)?;
 //! let mut block = vec![0.0_f32; 512];
-//!
-//! // Still off the audio thread: settle the state against silence, so the first
-//! // real block is clean. Do this again after every `reset()`.
-//! model.prewarm();
 //!
 //! // On the audio thread, once per block: in place, no allocation. State carries
 //! // across calls, so block-wise output matches one whole-buffer call.
@@ -31,11 +29,11 @@
 //!
 //! ## Design contract
 //!
-//! 1. **Parity.** Once past the model's warmup, the forward pass produces output
-//!    within `1e-5` per sample of the canonical Python and C++ implementations, for
-//!    the same `.nam` file and input. Enforced by `tests/parity.rs` against
-//!    reference-generated fixtures. After [`Model::prewarm`] there is no warmup to
-//!    get past, and the match holds from the first sample (`tests/prewarm.rs`).
+//! 1. **Parity.** The forward pass produces output within `1e-5` per sample of the
+//!    canonical Python and C++ implementations, for the same `.nam` file and input,
+//!    from the first sample: a [`Model`] starts settled, as the references do.
+//!    Enforced by `tests/parity.rs` and `tests/prewarm.rs` against
+//!    reference-generated fixtures.
 //! 2. **Real-time safety.** [`Model::process_buffer`] performs no heap allocation, no
 //!    locking and no system calls, on every architecture. All scratch buffers are
 //!    allocated in [`Model::from_nam`]. Enforced by `tests/rt_safety.rs`.
@@ -52,8 +50,9 @@
 //!
 //! A `SlimmableContainer` carries a width dial as a CPU/quality trade-off. Each
 //! submodel keeps its own state, so switching mid-stream leaves the newly-selected
-//! submodel to carry on from wherever it last left off. [`Model::prewarm`] settles
-//! every submodel, so the first switch to each one lands on a settled model.
+//! submodel to carry on from wherever it last left off. [`Model::from_nam`] and
+//! [`Model::reset`] settle every submodel, so the first switch to each one lands on a
+//! settled model.
 //! Switching allocates nothing and takes no locks, so it is safe to call from the
 //! audio thread.
 //!
@@ -103,31 +102,40 @@
 //! convolutions whose channel counts are not divisible by the group count, a container
 //! with no submodels, and similar.
 //!
-//! ## Warmup and state
+//! ## Prewarm and state
 //!
-//! A WaveNet's first [`Model::receptive_field`] samples are a startup transient, while
-//! the dilated stack fills against zero history. Biases mean that silence does not
-//! leave the network's state at zero, so the transient is audible.
+//! [`Model::from_nam`] returns a **prewarmed** model: one that has been settled
+//! against silence, so its first output samples are already what the model produces
+//! once it has been running. [`Model::reset`] returns it to exactly that state. This
+//! is what NAM Core does (its `Reset()` prewarms), and a model built here matches NAM
+//! Core from its first sample.
 //!
-//! **Going live:** call [`Model::prewarm`] once the model is built, before it
-//! processes real audio, as the [Quickstart](#quickstart) does. It pushes
-//! [`Model::prewarm_samples`] samples of silence through the model and discards the
-//! output, after which the model matches NAM Core from its first sample. NAM Core does
-//! this for you inside `Reset()`; this crate leaves it as an explicit call, so
-//! [`Model::from_nam`] and [`Model::reset`] both leave the model at its zero-filled
-//! starting state. Prewarming allocates nothing, but it runs the forward pass over the
-//! whole prewarm length, so do it off the audio thread.
+//! Why it matters: a network that starts from zero-filled history is not at rest.
+//! Its biases mean that silence does not leave the state at zero, so the opening
+//! samples of an un-prewarmed model are an audible startup transient:
+//! [`Model::receptive_field`] samples of it for a WaveNet, and up to about half a
+//! second for an LSTM whose stored initial state is not already settled. Prewarming
+//! runs [`Model::prewarm_samples`] samples of silence through the model first (the
+//! receptive field for a WaveNet, half a second of audio for an LSTM).
 //!
-//! The prewarm length is the receptive field for a WaveNet and half a second of audio
-//! for an LSTM. Do not use [`Model::receptive_field`] as the amount of silence to
-//! push: it is `0` for an LSTM, whose recurrent state still has to settle. LSTM files
-//! written by the trainer start from an initial hidden and cell state that is already
-//! settled, so prewarming changes little for them, but a file is free to carry any
-//! initial state.
+//! That pass happens once, inside `from_nam`, off the audio thread. The settled state
+//! is kept, so `reset` copies it back instead of running the model again: it
+//! allocates nothing and is cheap enough for the audio thread. For a
+//! `SlimmableContainer` both settle every submodel and leave the active selection
+//! where it is.
 //!
-//! [`Model::reset`] clears a model's state back to its starting point, so follow it
-//! with [`Model::prewarm`]. For a `SlimmableContainer` both act on every submodel and
-//! leave the active selection where it is.
+//! **Opting out.** [`Model::from_nam_without_prewarm`] and
+//! [`Model::reset_without_prewarm`] give the zero-filled starting state instead. That
+//! is what `from_nam` and `reset` did up to and including 0.4.1, so use them if you
+//! need output identical to that release, or to compare against a reference that
+//! starts from zero history. [`Model::prewarm`] settles such a model on demand; on a
+//! model that is already settled it changes nothing, so a host that pre-rolls silence
+//! itself keeps working as before.
+//!
+//! The lower-level [`WaveNet::new`] and [`Lstm::new`] are raw constructors and do not
+//! prewarm, as in NAM Core, where the factory settles a model and the constructors do
+//! not. Their own `prewarm()` settles them, and their `reset()` returns to the raw
+//! starting state.
 //!
 //! ## Sample rate
 //!

@@ -61,8 +61,9 @@ history, not of the audio.
 
 **Prewarm**:
 Deliberately settling an engine against silence before real audio, so the first block is
-clean. Distinct from Warmup, which is the transient that prewarming removes. Done by
-`Model::prewarm`, never implicitly at load or reset. Its length (`Model::prewarm_samples`) is
+clean. Distinct from Warmup, which is the transient that prewarming removes. An engine is
+prewarmed at load (`Model::from_nam`) and returns to that settled state on `Model::reset`, as
+in NAM Core; the `_without_prewarm` variants opt out. Its length (`Model::prewarm_samples`) is
 the Receptive field for a WaveNet and half a second for an LSTM.
 
 **Conditioning**:

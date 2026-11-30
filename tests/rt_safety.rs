@@ -170,36 +170,84 @@ fn slimmable_process_and_select_do_not_allocate() {
         m.process_buffer(&mut buffer);
         m.as_slimmable_mut().unwrap().set_slim_size(0.0);
         m.process_buffer(&mut buffer);
-        // reset() resets *every* submodel (iterate a Vec, fill pre-allocated buffers):
-        // still allocation-free, so a host may call it on the audio thread.
+        // reset() restores *every* submodel's settled state (iterate a Vec, copy into
+        // pre-allocated buffers): still allocation-free, so a host may call it on the
+        // audio thread. The same goes for the un-prewarmed variant.
         m.reset();
+        m.process_buffer(&mut buffer);
+        m.reset_without_prewarm();
     });
+}
+
+/// A WaveNet with a nested condition_dsp, a WaveNet conditioned by an LSTM, an LSTM,
+/// and a container (an LSTM and two WaveNets): every shape state can take.
+const STATEFUL_FIXTURES: [&str; 4] = [
+    "wavenet_condition_dsp.nam",
+    "condition_dsp_lstm.nam",
+    "reference_lstm.nam",
+    "slimmable_container.nam",
+];
+
+fn parse_fixture(name: &str) -> NamModel {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    let json = std::fs::read_to_string(path).expect("fixture");
+    NamModel::from_json_str(&json).expect("parse model")
+}
+
+#[test]
+fn reset_and_reset_without_prewarm_do_not_allocate() {
+    // `reset` restores the settled state captured at construction by copying it back;
+    // `reset_without_prewarm` clears to the zero-filled state. Neither may allocate:
+    // a host is allowed to call them on the audio thread. Checked on a model from
+    // each constructor, with no warm-up call outside the guard.
+    for name in STATEFUL_FIXTURES {
+        let nam = parse_fixture(name);
+        let mut buffer = vec![0.0_f32; 2100]; // > MAX_BLOCK
+        for mut m in [
+            Model::from_nam(&nam).expect("build model"),
+            Model::from_nam_without_prewarm(&nam).expect("build model"),
+        ] {
+            assert_no_alloc(|| {
+                m.reset();
+                m.process_buffer(&mut buffer);
+                m.reset();
+                m.process_buffer(&mut buffer);
+                m.reset_without_prewarm();
+                m.process_buffer(&mut buffer);
+                m.reset_without_prewarm();
+                m.reset();
+            });
+        }
+    }
 }
 
 #[test]
 fn prewarm_does_not_allocate() {
     // `prewarm` is a setup call rather than an audio-thread one, but it is still
     // allocation-free on every architecture: the silence it pushes lives on the stack.
-    // Covers a WaveNet with a nested condition_dsp, an LSTM, and a container (which
-    // prewarms all of its submodels, an LSTM and two WaveNets).
-    for name in [
-        "wavenet_condition_dsp.nam",
-        "reference_lstm.nam",
-        "slimmable_container.nam",
-    ] {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures")
-            .join(name);
-        let json = std::fs::read_to_string(path).expect("fixture");
-        let model = NamModel::from_json_str(&json).expect("parse model");
-        let mut m = Model::from_nam(&model).expect("build model");
-
-        // No warm-up outside the guard: the first call on a fresh model is the one a
-        // host makes.
+    for name in STATEFUL_FIXTURES {
+        let mut m = Model::from_nam_without_prewarm(&parse_fixture(name)).expect("build model");
         assert_no_alloc(|| {
             m.prewarm();
-            m.reset();
+            m.reset_without_prewarm();
             m.prewarm();
         });
     }
+}
+
+#[test]
+fn reset_on_a_hand_wrapped_raw_model_does_not_allocate() {
+    // A `Model` assembled around a raw `WaveNet::new` / `Lstm::new` has no captured
+    // settled state, so `reset` clears and re-runs the prewarm. Slower, but it must
+    // still not allocate.
+    let mut wavenet = Model::WaveNet(Box::new(
+        WaveNet::new(&parse_fixture("wavenet_condition_dsp.nam")).expect("build WaveNet"),
+    ));
+    let mut lstm = Model::Lstm(Lstm::new(&parse_fixture("reference_lstm.nam")).expect("build"));
+    assert_no_alloc(|| {
+        wavenet.reset();
+        lstm.reset();
+    });
 }

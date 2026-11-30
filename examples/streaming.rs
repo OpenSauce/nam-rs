@@ -21,6 +21,8 @@ fn main() -> Result<(), nam_rs::Error> {
         .expect("usage: streaming <model.nam>");
 
     // --- Setup (off the audio thread): parsing and `Model::from_nam` allocate. ---
+    // `from_nam` also prewarms: it settles the model against silence, so the first
+    // real block is not a startup transient.
     let model = NamModel::from_file(&path)?;
     let mut amp = Model::from_nam(&model)?;
 
@@ -49,15 +51,10 @@ fn main() -> Result<(), nam_rs::Error> {
     };
     println!("loaded {path}: {summary}");
 
-    // Going live: settle the model against silence so the first real block is not a
-    // startup transient. Still off the audio thread — this runs the forward pass over
-    // `prewarm_samples()` samples (the receptive field for a WaveNet, half a second
-    // for an LSTM).
     println!(
-        "prewarming over {} samples of silence",
+        "prewarmed over {} samples of silence at load",
         amp.prewarm_samples()
     );
-    amp.prewarm();
 
     // A test signal of a few blocks.
     let signal: Vec<f32> = (0..8 * BLOCK)
@@ -72,10 +69,9 @@ fn main() -> Result<(), nam_rs::Error> {
         amp.process_buffer(block);
     }
 
-    // Streaming must equal one big call — `reset()` then `prewarm()` returns the model
-    // to the same settled state the first run started from.
+    // Streaming must equal one big call — `reset()` returns the model to the same
+    // settled state the first run started from.
     amp.reset();
-    amp.prewarm();
     let mut oneshot = signal.clone();
     amp.process_buffer(&mut oneshot);
 

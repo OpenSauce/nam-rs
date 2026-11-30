@@ -53,6 +53,10 @@ pub(super) struct Conv1d {
     stride: usize,
     /// The column the next input goes to. Always `>= hist_len`.
     w: usize,
+    /// Planar `[in_ch][hist_len]` copy of the newest `hist_len` columns, taken by
+    /// [`Conv1d::capture_settled`] once the model has been prewarmed. Empty until
+    /// then, and always empty for a 1x1 convolution.
+    settled: Vec<f32>,
     /// Run the AVX2 build of the block kernel. Set from [`avx2_available`]
     /// when the conv is built; tests clear it to compare the two builds. The
     /// kernel checks the CPU again before it trusts it.
@@ -148,6 +152,7 @@ impl Conv1d {
             hist: vec![0.0; in_ch * stride],
             stride,
             w: hist_len,
+            settled: Vec::new(),
             #[cfg(target_arch = "x86_64")]
             avx2: avx2_available(),
         }
@@ -396,6 +401,37 @@ impl Conv1d {
     pub(super) fn reset(&mut self) {
         self.hist.iter_mut().for_each(|x| *x = 0.0);
         self.w = self.hist_len;
+    }
+
+    /// Remember the current history as the settled state [`Conv1d::restore_settled`]
+    /// returns to. Only the newest `hist_len` columns matter: nothing older is ever
+    /// read again. Allocates, so it belongs to model construction.
+    pub(super) fn capture_settled(&mut self) {
+        let (h, s, w) = (self.hist_len, self.stride, self.w);
+        self.settled.clear();
+        self.settled.reserve_exact(self.in_ch * h);
+        for j in 0..self.in_ch {
+            let row = j * s;
+            self.settled
+                .extend_from_slice(&self.hist[row + w - h..row + w]);
+        }
+    }
+
+    /// Put the history back to what [`Conv1d::capture_settled`] saw, with the write
+    /// cursor at its starting column. A copy of `in_ch * hist_len` values: no
+    /// allocation, and less work than [`Conv1d::reset`], which clears whole rows.
+    pub(super) fn restore_settled(&mut self) {
+        let (h, s) = (self.hist_len, self.stride);
+        debug_assert_eq!(
+            self.settled.len(),
+            self.in_ch * h,
+            "settled state not captured"
+        );
+        for (j, saved) in self.settled.chunks_exact(h.max(1)).enumerate() {
+            let row = j * s;
+            self.hist[row..row + h].copy_from_slice(saved);
+        }
+        self.w = h;
     }
 }
 

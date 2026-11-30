@@ -46,6 +46,7 @@ These files pin nam-rs to the reference NAM WaveNet forward pass.
 | `expected_lstm_unsettled_prewarmed.json` | NAMCore v0.6.0 prewarmed oracle output for `lstm_unsettled.nam` on `input_lstm.json`. |
 | `condition_dsp_lstm.nam`        | `condition_dsp_mono.nam` with its nested `condition_dsp` swapped for `reference_lstm.nam` (`make_prewarm_fixtures.py`): the one shape whose prewarm length (24010) exceeds its receptive field. |
 | `expected_condition_dsp_lstm_prewarmed.json` | NAMCore v0.6.0 prewarmed oracle output for `condition_dsp_lstm.nam` on `input_lstm.json`. |
+| `expected_conv_head_zero_init.json`, `expected_post_stack_head_zero_init.json`, `expected_lstm_unsettled_zero_init.json` | NAMCore v0.6.0 oracle output with prewarm **off** (`NAM_ORACLE_ZERO_INIT=1`) on existing inputs (`make_prewarm_fixtures.py`). Reference for the opt-out, `Model::from_nam_without_prewarm`, from the first sample. |
 
 ## LSTM fixtures
 
@@ -154,11 +155,12 @@ nam-rs matches canonical torch NAM to ~`1.5e-7`. nam-rs deliberately follows the
 streaming convention because a real-time `process_buffer` cannot pre-pad an unbounded
 stream; the numpy fallback follows it too.
 
-`Model::prewarm()` removes the difference: pushing `prewarm_samples()` zeros through
-a fresh model is the streaming equivalent of torch's zero pre-padding, and it is what
-NAM Core's `Reset()` does. `tests/prewarm.rs` prewarms and then compares **every**
-sample, with no skip, against the torch fixtures and against the NAMCore oracle
-outputs (which are prewarmed runs).
+Prewarming removes the difference: pushing `prewarm_samples()` zeros through a
+zero-filled model is the streaming equivalent of torch's zero pre-padding, and it is
+what NAM Core's `Reset()` does. `Model::from_nam` now prewarms, so `tests/prewarm.rs`
+compares **every** sample, with no skip, against the torch fixtures and against the
+NAMCore oracle outputs (which are prewarmed runs). `tests/parity.rs` predates that and
+still skips the receptive field; the raw `WaveNet::new` it uses does not prewarm.
 
 ## Layering of validation
 

@@ -31,10 +31,19 @@ pub struct Lstm {
     pub(crate) output_level_dbu: Option<f32>,
     /// The expected sample rate of the model
     pub(crate) expected_sample_rate: f64,
+    /// Whether [`Lstm::capture_settled`] has run, i.e. whether there is a settled
+    /// state for [`Lstm::restore_settled`] to copy back.
+    settled_captured: bool,
 }
 
 impl Lstm {
     /// Build a runnable LSTM from a parsed `.nam`. All allocation happens here.
+    ///
+    /// This is the raw constructor: the model starts from the initial hidden and cell
+    /// state stored in the file and is **not** prewarmed.
+    /// [`Model::from_nam`](crate::Model::from_nam) is the one that returns a settled
+    /// model, as NAM Core's factory does and its constructors do not. Call
+    /// [`Lstm::prewarm`] to settle a model built here.
     pub fn new(model: &NamModel) -> Result<Self, Error> {
         let cfg = match &model.config {
             ModelConfig::Lstm(cfg) => cfg,
@@ -90,6 +99,7 @@ impl Lstm {
             buf_a: vec![0.0; h.max(1)],
             buf_b: vec![0.0; h.max(1)],
             expected_sample_rate: model.expected_sample_rate(),
+            settled_captured: false,
             loudness: model.loudness(),
             input_level_dbu: model.input_level_dbu(),
             output_level_dbu: model.output_level_dbu(),
@@ -128,10 +138,44 @@ impl Lstm {
         y
     }
 
-    /// Reset all recurrent state to the exported initial hidden/cell vectors.
+    /// Reset all recurrent state to the exported initial hidden/cell vectors: the
+    /// state [`Lstm::new`] starts from.
+    ///
+    /// Like `new`, this does not prewarm; follow it with [`Lstm::prewarm`] for a
+    /// settled model. (On a [`crate::Model`], [`Model::reset`](crate::Model::reset)
+    /// restores the settled state directly.)
     pub fn reset(&mut self) {
         for c in &mut self.cells {
             c.reset();
+        }
+        self.buf_a.fill(0.0);
+        self.buf_b.fill(0.0);
+    }
+
+    /// Remember the current recurrent state as the settled state
+    /// [`Lstm::restore_settled`] returns to. Allocates; called once by
+    /// [`crate::Model`] at construction, after the prewarm.
+    pub(crate) fn capture_settled(&mut self) {
+        for c in &mut self.cells {
+            c.capture_settled();
+        }
+        self.settled_captured = true;
+    }
+
+    /// Return to the state [`Lstm::capture_settled`] saw. Copies only: no allocation,
+    /// no forward pass.
+    ///
+    /// If nothing was ever captured (a raw [`Lstm::new`] wrapped in a [`crate::Model`]
+    /// by hand), it gets to the same state the long way instead: reset, then prewarm.
+    /// Still allocation-free.
+    pub(crate) fn restore_settled(&mut self) {
+        if !self.settled_captured {
+            self.reset();
+            self.prewarm();
+            return;
+        }
+        for c in &mut self.cells {
+            c.restore_settled();
         }
         self.buf_a.fill(0.0);
         self.buf_b.fill(0.0);

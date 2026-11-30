@@ -2,8 +2,8 @@
 //!
 //! A `.nam` file is a JSON object. The fields here mirror NAM's
 //! `export_config()` / `export_weights()` output (see crate-level attribution).
-//! WaveNet, LSTM, Linear, and SlimmableContainer architectures are parsed here (see
-//! [`ModelConfig`]);
+//! WaveNet, LSTM, Linear, SlimmableContainer and Sequential architectures are parsed
+//! here (see [`ModelConfig`]);
 //! the runtime forward passes live in their own modules.
 
 use serde::de::{self, Deserializer};
@@ -185,6 +185,63 @@ pub struct SlimmableConfig {
     pub submodels: Vec<SlimmableSubmodel>,
 }
 
+/// `Sequential` configuration: complete models run in series, each on the output of
+/// the one before it. The wrapper holds no weights of its own.
+///
+/// Every child is a whole `.nam` file in its own right, with its own version,
+/// architecture, config and weights, and may be of any architecture, another
+/// Sequential included. Python trainer releases up to and including 0.13.0, the
+/// latest at the time of writing, export bare child configs instead, with every
+/// child's weights concatenated at the top level. NAM Core does not read that
+/// layout and neither does this crate: such a file fails to parse. The trainer's
+/// `main` branch writes the complete-child layout.
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SequentialConfig {
+    /// The child models, in the order the audio passes through them.
+    pub models: Vec<NamModel>,
+}
+
+impl<'de> Deserialize<'de> for SequentialConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        /// What NAM Core requires of each child before it builds one.
+        const REQUIRED: [&str; 4] = ["version", "architecture", "config", "weights"];
+
+        #[derive(Deserialize)]
+        struct Raw {
+            models: Vec<serde_json::Value>,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        let models = raw
+            .models
+            .into_iter()
+            .enumerate()
+            .map(|(i, child)| {
+                // Said here, by name, because the typed parse would only report
+                // whichever key it missed first, and a file in the old layout is
+                // a real thing to be handed.
+                if !REQUIRED.iter().all(|key| child.get(key).is_some()) {
+                    return Err(de::Error::custom(format!(
+                        "Sequential child {i} is not a complete model with version, \
+                         architecture, config and weights (the layout of bare child \
+                         configs and concatenated top-level weights, which Python \
+                         trainer releases up to 0.13.0 export, is not supported)"
+                    )));
+                }
+                serde_json::from_value(child).map_err(de::Error::custom)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { models })
+    }
+}
+
 /// Architecture-specific configuration, tagged by `NamModel.architecture`.
 ///
 /// `#[non_exhaustive]` so a new architecture doesn't break downstream `match`es:
@@ -201,6 +258,8 @@ pub enum ModelConfig {
     Linear(LinearConfig),
     /// SlimmableContainer: a width-selectable set of standalone submodels.
     Slimmable(SlimmableConfig),
+    /// Sequential: complete child models run in series.
+    Sequential(SequentialConfig),
 }
 
 /// The oldest `.nam` format version the loaders accept, as `[major, minor, patch]`.
@@ -256,9 +315,10 @@ fn is_supported_version(version: &str) -> bool {
 /// in that order too, each nested model as it is built.
 ///
 /// A nested model is looked for only where the file's architecture reads one, in a
-/// WaveNet's `condition_dsp` and a SlimmableContainer's submodels, so a stray key
-/// that nothing parses is not held to a version. A model with no `version` string
-/// has nothing to refuse here, and the typed parse reports it.
+/// WaveNet's `condition_dsp`, a SlimmableContainer's submodels and a Sequential's
+/// children, so a stray key that nothing parses is not held to a version. A model
+/// with no `version` string has nothing to refuse here, and the typed parse reports
+/// it.
 fn first_unsupported_version(file: &serde_json::Value) -> Option<&str> {
     let version = file.get("version")?.as_str()?;
     if !is_supported_version(version) {
@@ -272,6 +332,11 @@ fn first_unsupported_version(file: &serde_json::Value) -> Option<&str> {
             .as_array()?
             .iter()
             .filter_map(|submodel| submodel.get("model"))
+            .find_map(first_unsupported_version),
+        "Sequential" => config
+            .get("models")?
+            .as_array()?
+            .iter()
             .find_map(first_unsupported_version),
         _ => None,
     }
@@ -318,6 +383,9 @@ impl<'de> Deserialize<'de> for NamModel {
                 ModelConfig::Linear(serde_json::from_value(raw.config).map_err(de::Error::custom)?)
             }
             "SlimmableContainer" => ModelConfig::Slimmable(
+                serde_json::from_value(raw.config).map_err(de::Error::custom)?,
+            ),
+            "Sequential" => ModelConfig::Sequential(
                 serde_json::from_value(raw.config).map_err(de::Error::custom)?,
             ),
             other => {
@@ -655,7 +723,7 @@ impl NamModel {
         if let Some(architecture) = value.get("architecture").and_then(|value| value.as_str()) {
             if !matches!(
                 architecture,
-                "WaveNet" | "LSTM" | "Linear" | "SlimmableContainer"
+                "WaveNet" | "LSTM" | "Linear" | "SlimmableContainer" | "Sequential"
             ) {
                 return Err(Error::UnsupportedArchitecture(architecture.to_owned()));
             }
@@ -674,9 +742,20 @@ impl NamModel {
     /// different rate, resample to this rate before [`crate::Model::process_buffer`]
     /// and back afterwards — resampling is the caller's responsibility. Mirrors NAM
     /// Core's `GetExpectedSampleRate()`.
+    ///
+    /// A Sequential that states no rate of its own takes its children's, as in NAM
+    /// Core: the rate of the first child that has one, and the default only when
+    /// none does. The children cannot disagree, because
+    /// [`Model::from_nam`](crate::Model::from_nam) refuses a chain whose stated
+    /// rates differ.
     #[must_use]
     pub fn expected_sample_rate(&self) -> f64 {
-        self.sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE)
+        match &self.config {
+            ModelConfig::Sequential(_) => {
+                self.resolved_sample_rate().unwrap_or(DEFAULT_SAMPLE_RATE)
+            }
+            _ => self.sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE),
+        }
     }
 
     /// The sample rate the file states, or `None` where NAM Core takes the rate as
@@ -686,10 +765,29 @@ impl NamModel {
     /// The load checks that compare a nested model's rate with that of the model
     /// around it read this and not [`Self::expected_sample_rate`]. NAM Core compares
     /// what the files state, and the 48 kHz assumed there would turn an unknown rate
-    /// into one that agrees with 48 kHz and disagrees with every other.
+    /// into one that agrees with 48 kHz and disagrees with every other. (For the
+    /// nested model's side they read [`Self::resolved_sample_rate`], which is this
+    /// for every architecture but a Sequential.)
     pub(crate) fn known_sample_rate(&self) -> Option<f64> {
         const UNKNOWN: f64 = -1.0;
         self.sample_rate.filter(|&rate| rate != UNKNOWN)
+    }
+
+    /// The sample rate this model presents to a model it is nested in: NAM Core's
+    /// `GetExpectedSampleRate()`, with `None` for its unknown rate.
+    ///
+    /// That is the rate the file states ([`Self::known_sample_rate`]) for every
+    /// architecture but one. A Sequential that states none takes the rate of its
+    /// first child that presents one (`resolve_expected_sample_rate` in NAM Core's
+    /// `sequential.cpp`), so a parent that compares rates has to compare this and
+    /// not the file's own field.
+    pub(crate) fn resolved_sample_rate(&self) -> Option<f64> {
+        match (self.known_sample_rate(), &self.config) {
+            (None, ModelConfig::Sequential(cfg)) => {
+                cfg.models.iter().find_map(Self::resolved_sample_rate)
+            }
+            (rate, _) => rate,
+        }
     }
 
     /// The file's descriptive [`Metadata`] — name, gear, tone, trainer, date, loudness

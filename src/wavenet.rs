@@ -194,7 +194,8 @@ impl WaveNet {
             crate::model::ModelConfig::WaveNet(cfg) => cfg,
             crate::model::ModelConfig::Lstm(_)
             | crate::model::ModelConfig::Linear(_)
-            | crate::model::ModelConfig::Slimmable(_) => {
+            | crate::model::ModelConfig::Slimmable(_)
+            | crate::model::ModelConfig::Sequential(_) => {
                 return Err(Error::UnsupportedArchitecture(model.architecture.clone()))
             }
         };
@@ -844,6 +845,13 @@ fn check_wiring(cfg: &WaveNetConfig) -> Result<(), Error> {
 /// leaves out: a `condition_dsp` that states 48 kHz under a WaveNet that states
 /// nothing is refused, as NAM Core refuses it.
 ///
+/// The nested side is the rate that model presents
+/// ([`NamModel::resolved_sample_rate`]), which is the rate its file states for every
+/// architecture but a Sequential: one that states none presents its children's, and
+/// that is what NAM Core compares. (A Sequential is then refused as a
+/// `condition_dsp` whatever its rate, when it comes to be built. This check stays
+/// right for it all the same, and names a rate mismatch where there is one.)
+///
 /// Config arithmetic only, so it runs before the nested model is built. Each
 /// `condition_dsp` is held to the WaveNet directly above it, and a WaveNet that is a
 /// container's submodel to that container by the container's own check.
@@ -851,7 +859,7 @@ fn check_condition_dsp_sample_rate(model: &NamModel, cfg: &WaveNetConfig) -> Res
     let Some(nested) = &cfg.condition_dsp else {
         return Ok(());
     };
-    let (rate, nested_rate) = (model.known_sample_rate(), nested.known_sample_rate());
+    let (rate, nested_rate) = (model.known_sample_rate(), nested.resolved_sample_rate());
     if nested_rate != rate {
         let in_words = |rate: Option<f64>| match rate {
             Some(hz) => format!("{hz} Hz"),
@@ -976,9 +984,9 @@ fn receptive_field(cfg: &WaveNetConfig, base: usize) -> Result<usize, Error> {
 /// How many `f32`s of convolution history building `model` allocates: for each conv
 /// that keeps history, its input channels times the storage [`history_geometry`]
 /// gives each of them, summed over the model, its nested `condition_dsp` and, for a
-/// container, every submodel (all of them are built). An LSTM keeps none. A Linear's
-/// is not counted: each tap of it is a weight in the file, so unlike a dilation it
-/// cannot ask for more than the file itself holds.
+/// container or a Sequential, every submodel or child (all of them are built). An
+/// LSTM keeps none. A Linear's is not counted: each tap of it is a weight in the
+/// file, so unlike a dilation it cannot ask for more than the file itself holds.
 ///
 /// Config arithmetic only: nothing is built. [`Error::ConfigTooLarge`] on overflow.
 fn history_floats(model: &NamModel) -> Result<usize, Error> {
@@ -989,6 +997,10 @@ fn history_floats(model: &NamModel) -> Result<usize, Error> {
             .submodels
             .iter()
             .try_fold(0, |total, sm| add(total, history_floats(&sm.model)?)),
+        ModelConfig::Sequential(cfg) => cfg
+            .models
+            .iter()
+            .try_fold(0, |total, child| add(total, history_floats(child)?)),
         ModelConfig::WaveNet(cfg) => {
             let mut total = match &cfg.condition_dsp {
                 Some(nested) => history_floats(nested)?,
@@ -1010,8 +1022,8 @@ fn history_floats(model: &NamModel) -> Result<usize, Error> {
 /// Refuse a `model` whose convolution history, over everything that building it
 /// builds, is more than [`MAX_HISTORY_FLOATS`]. Called before anything is allocated:
 /// by [`WaveNet::new`] for a WaveNet and what is nested in it, and by
-/// [`Model::from_nam`](crate::Model::from_nam) for a container, where the budget is
-/// shared between the submodels.
+/// [`Model::from_nam`](crate::Model::from_nam) for a container or a Sequential, where
+/// the budget is shared between the submodels or the children.
 pub(crate) fn check_history_budget(model: &NamModel) -> Result<(), Error> {
     if history_floats(model)? > MAX_HISTORY_FLOATS {
         return Err(Error::ConfigTooLarge);

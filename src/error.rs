@@ -28,9 +28,10 @@ pub enum Error {
     /// is read, so a file of another version is reported as that and not as a
     /// [`Json`](Self::Json) error about a field it lacks.
     ///
-    /// A nested model, a `condition_dsp` or a container's submodel, carries a
-    /// version of its own and is held to the same range, so the string may be that
-    /// one and not the file's. See "File versions" in the crate-level docs.
+    /// A nested model, a `condition_dsp`, a container's submodel or a Sequential's
+    /// child, carries a version of its own and is held to the same range, so the
+    /// string may be that one and not the file's. See "File versions" in the
+    /// crate-level docs.
     #[error("unsupported .nam file version {0:?}: supported versions are 0.5.0 up to 0.7.x")]
     UnsupportedVersion(String),
 
@@ -44,16 +45,19 @@ pub enum Error {
 
     /// A `.nam` config uses a feature this crate does not yet implement (e.g.
     /// multi-channel input, a post-stack head with more than one output channel,
-    /// mixed gating modes within one layer array, or an empty container), or its
-    /// parts do not fit together (e.g. a layer array whose `input_size` is not the
-    /// channel count of the array before it, or a convolution with no channels).
+    /// mixed gating modes within one layer array, an empty container, or a
+    /// Sequential as a `condition_dsp`), or its parts do not fit together (e.g. a
+    /// layer array whose `input_size` is not the channel count of the array before
+    /// it, a convolution with no channels, or a Sequential whose children state
+    /// different sample rates).
     /// Rejected explicitly rather than silently mis-run — see the crate-level
     /// docs for the full list of supported and rejected features.
     #[error("unsupported model feature: {0}")]
     UnsupportedFeature(String),
 
     /// The flat `weights` array did not contain the number of values the
-    /// `config` implies (corrupt file, or a config/weights mismatch).
+    /// `config` implies (corrupt file, or a config/weights mismatch). A Sequential
+    /// implies none: its children carry their own.
     #[error("weight count mismatch: config implies {expected} weights, file has {found}")]
     // Deliberately not `#[non_exhaustive]`, unlike the rest of the parsed surface:
     // the two counts are the whole error, so a pattern on it need not end in `..`.
@@ -81,14 +85,23 @@ pub enum Error {
     ///   what is held to `2^20`. Loading keeps a receptive field of history per
     ///   channel and runs the model over the prewarm length.
     /// - The convolution history of all the file's WaveNets together, every
-    ///   submodel and nested `condition_dsp` included, is more than `2^26` values
-    ///   (256 MiB).
+    ///   submodel, nested `condition_dsp` and child of a Sequential included, is
+    ///   more than `2^26` values (256 MiB).
+    /// - A Sequential's prewarm length
+    ///   ([`Model::prewarm_samples`](crate::Model::prewarm_samples)) is more than
+    ///   `2^20` samples: what its children need for their own state, plus its
+    ///   receptive field. Loading runs the whole chain over that many samples, so
+    ///   children that are each within their own limits can still add up to too
+    ///   much: three LSTMs at 768 kHz, or impulse responses of more than a million
+    ///   taps between them.
     ///
     /// The model that is too large is never built: each check runs before that model
     /// allocates anything. What the loader had already built by then, a nested
     /// `condition_dsp` or the submodels that come before it in a container, passed
     /// the same checks, so it is within the same ceilings; it is dropped with the
-    /// error.
+    /// error. (The children of a Sequential that would take too long to settle are
+    /// the one case built first: the length is only known once they are. Each passed
+    /// its own checks, and the chain is never run.)
     ///
     /// Real models are orders of magnitude below both ceilings: NAM's standard
     /// WaveNet has a receptive field of 4093 samples and keeps about 0.3 million

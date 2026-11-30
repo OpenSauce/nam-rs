@@ -621,6 +621,140 @@ fn parses_slimmable_container() {
     assert_eq!(cfg.submodels[2].model.architecture, "WaveNet");
 }
 
+#[test]
+fn parses_sequential() {
+    let m = NamModel::from_json_str(&fixture_json("sequential_three.nam").to_string())
+        .expect("parse sequential");
+    assert_eq!(m.architecture, "Sequential");
+    assert!(
+        m.weights.is_empty(),
+        "the wrapper has no weights of its own"
+    );
+    let ModelConfig::Sequential(cfg) = &m.config else {
+        panic!("expected Sequential config, got {:?}", m.config);
+    };
+    // Each child is a whole file: its own architecture, version, config and weights.
+    let architectures: Vec<&str> = cfg.models.iter().map(|c| c.architecture.as_str()).collect();
+    assert_eq!(architectures, ["WaveNet", "LSTM", "Linear"]);
+    assert!(cfg.models.iter().all(|child| !child.weights.is_empty()));
+    assert!(matches!(cfg.models[0].config, ModelConfig::WaveNet(_)));
+    assert_eq!(cfg.models[2].version, "0.5.4");
+
+    // Children nest: a container and another Sequential.
+    let m = NamModel::from_json_str(&fixture_json("sequential_nested.nam").to_string())
+        .expect("parse nested sequential");
+    let ModelConfig::Sequential(cfg) = &m.config else {
+        panic!("expected Sequential config, got {:?}", m.config);
+    };
+    assert!(matches!(cfg.models[0].config, ModelConfig::Slimmable(_)));
+    let ModelConfig::Sequential(inner) = &cfg.models[1].config else {
+        panic!(
+            "expected a nested Sequential, got {:?}",
+            cfg.models[1].config
+        );
+    };
+    assert_eq!(inner.models.len(), 2);
+}
+
+#[test]
+fn the_sequential_architecture_name_is_case_sensitive() {
+    let mut file = fixture_json("sequential_wavenet_linear.nam");
+    file["architecture"] = "sequential".into();
+    assert!(matches!(
+        NamModel::from_json_str(&file.to_string()),
+        Err(Error::UnsupportedArchitecture(a)) if a == "sequential"
+    ));
+}
+
+#[test]
+fn a_sequential_without_a_list_of_models_is_a_json_error() {
+    for (label, models) in [
+        ("missing", None),
+        ("null", Some(serde_json::Value::Null)),
+        ("an object", Some(serde_json::json!({"a": 1}))),
+        ("a number", Some(serde_json::json!(3))),
+    ] {
+        let mut file = fixture_json("sequential_wavenet_linear.nam");
+        let config = file["config"].as_object_mut().unwrap();
+        match models {
+            Some(models) => config.insert("models".into(), models),
+            None => config.remove("models"),
+        };
+        let err = assert_every_loader_agrees(
+            &format!("sequential_models_{}", label.replace(' ', "_")),
+            &file.to_string(),
+        )
+        .expect_err(label);
+        assert!(matches!(err, Error::Json(_)), "{label}: {err:?}");
+    }
+}
+
+#[test]
+fn a_sequential_child_that_is_not_a_complete_model_is_a_json_error_that_says_so() {
+    // NAM Core: "each child must be a complete NAM model with version, architecture,
+    // config, and weights".
+    let incomplete = |label: &str, file: &serde_json::Value| {
+        let err = NamModel::from_json_str(&file.to_string()).expect_err(label);
+        assert!(matches!(err, Error::Json(_)), "{label}: {err:?}");
+        let message = err.to_string();
+        assert!(
+            message.contains("Sequential child 1 is not a complete model"),
+            "{label}: {message}"
+        );
+    };
+    for key in ["version", "architecture", "config", "weights"] {
+        let mut file = fixture_json("sequential_wavenet_linear.nam");
+        file["config"]["models"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        incomplete(key, &file);
+    }
+    let mut file = fixture_json("sequential_wavenet_linear.nam");
+    file["config"]["models"][1] = serde_json::json!(3);
+    incomplete("not an object", &file);
+}
+
+#[test]
+fn the_older_sequential_layout_is_refused() {
+    // What trainers wrote before NAM Core read the architecture: each child is a
+    // bare config, with no architecture of its own, and every child's weights are
+    // concatenated at the top level. NAM Core refuses it, and so does the parser.
+    let new = fixture_json("sequential_wavenet_linear.nam");
+    let children = new["config"]["models"].as_array().unwrap();
+    let weights: Vec<serde_json::Value> = children
+        .iter()
+        .flat_map(|child| child["weights"].as_array().unwrap().clone())
+        .collect();
+    let configs: Vec<serde_json::Value> = children
+        .iter()
+        .map(|child| child["config"].clone())
+        .collect();
+    let mut old = new.clone();
+    old["config"]["models"] = configs.into();
+    old["weights"] = weights.into();
+
+    let err = assert_every_loader_agrees("sequential_old_layout", &old.to_string())
+        .expect_err("the old layout");
+    assert!(matches!(err, Error::Json(_)), "{err:?}");
+    let message = err.to_string();
+    assert!(
+        message.contains("Sequential child 0 is not a complete model")
+            && message.contains("bare child configs"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_sequential_child_of_an_unknown_architecture_is_a_json_error_that_names_it() {
+    // As for the other nested models: `UnsupportedArchitecture` is the file's own.
+    let mut file = fixture_json("sequential_wavenet_linear.nam");
+    file["config"]["models"][0]["architecture"] = "ConvNet".into();
+    let err = NamModel::from_json_str(&file.to_string()).expect_err("ConvNet child");
+    assert!(matches!(err, Error::Json(_)), "{err:?}");
+    assert!(err.to_string().contains("ConvNet"), "{err}");
+}
+
 /// The real downloaded A2 captures (gitignored for licensing) must now PARSE
 /// cleanly (the `missing field head_size` bug is fixed) and, until the forward-pass
 /// phases land, be rejected at build time with a clear UnsupportedFeature — never a
@@ -1252,6 +1386,55 @@ fn with_submodel_condition_dsp_version(version: &str) -> serde_json::Value {
     file
 }
 
+/// `sequential_wavenet_linear.nam` with its second child declaring `version`.
+fn with_sequential_child_version(version: &str) -> serde_json::Value {
+    let mut file = fixture_json("sequential_wavenet_linear.nam");
+    file["config"]["models"][1]["version"] = version.into();
+    file
+}
+
+/// A child two deep: `sequential_nested.nam`, whose second child is a Sequential,
+/// with that one's second child declaring `version`.
+fn with_sequential_grandchild_version(version: &str) -> serde_json::Value {
+    let mut file = fixture_json("sequential_nested.nam");
+    file["config"]["models"][1]["config"]["models"][1]["version"] = version.into();
+    file
+}
+
+/// And through the other kind of nesting: `sequential_nested.nam`, whose first
+/// child is a container, with that one's first submodel declaring `version`.
+fn with_sequential_container_submodel_version(version: &str) -> serde_json::Value {
+    let mut file = fixture_json("sequential_nested.nam");
+    file["config"]["models"][0]["config"]["submodels"][0]["model"]["version"] = version.into();
+    file
+}
+
+#[test]
+fn a_sequential_child_is_held_to_the_same_versions() {
+    type Craft = fn(&str) -> serde_json::Value;
+    let places: [(&str, Craft); 3] = [
+        ("child", with_sequential_child_version),
+        ("grandchild", with_sequential_grandchild_version),
+        (
+            "container_submodel",
+            with_sequential_container_submodel_version,
+        ),
+    ];
+    for (place, craft) in places {
+        for version in NESTED_ACCEPTED {
+            let json = craft(version).to_string();
+            let model = NamModel::from_json_str(&json)
+                .unwrap_or_else(|err| panic!("{place} {version:?} must load, got {err:?}"));
+            Model::from_nam(&model).expect("and build");
+        }
+        for (i, version) in NESTED_REJECTED.iter().enumerate() {
+            let json = craft(version).to_string();
+            let result = assert_every_loader_agrees(&format!("sequential_{place}_{i}"), &json);
+            assert_unsupported_version(result, version, place);
+        }
+    }
+}
+
 #[test]
 fn a_condition_dsp_is_held_to_the_same_versions() {
     for version in NESTED_ACCEPTED {
@@ -1339,7 +1522,7 @@ fn nam_core_gives_the_same_verdict_on_every_version() {
         file["version"] = version.into();
         file
     };
-    let tables: [(&str, Craft, &[&str], &[&str]); 4] = [
+    let tables: [(&str, Craft, &[&str], &[&str]); 7] = [
         (
             "file",
             with_file_version,
@@ -1361,6 +1544,24 @@ fn nam_core_gives_the_same_verdict_on_every_version() {
         (
             "two_deep",
             with_submodel_condition_dsp_version,
+            NESTED_ACCEPTED,
+            NESTED_REJECTED,
+        ),
+        (
+            "sequential_child",
+            with_sequential_child_version,
+            NESTED_ACCEPTED,
+            NESTED_REJECTED,
+        ),
+        (
+            "sequential_grandchild",
+            with_sequential_grandchild_version,
+            NESTED_ACCEPTED,
+            NESTED_REJECTED,
+        ),
+        (
+            "sequential_container_submodel",
+            with_sequential_container_submodel_version,
             NESTED_ACCEPTED,
             NESTED_REJECTED,
         ),
@@ -1416,6 +1617,23 @@ fn the_first_unsupported_version_in_file_order_is_the_one_named() {
         "0.3.0",
         "first submodel before second",
     );
+
+    // The same for a Sequential: its own version, then its children's in order,
+    // each child's nested models before the next child.
+    let mut file = fixture_json("sequential_nested.nam");
+    file["config"]["models"][0]["config"]["submodels"][1]["model"]["version"] = "0.3.0".into();
+    file["config"]["models"][1]["version"] = "0.9.0".into();
+    assert_unsupported_version(
+        NamModel::from_json_str(&file.to_string()),
+        "0.3.0",
+        "inside the first child before the second child",
+    );
+    file["version"] = "0.2.0".into();
+    assert_unsupported_version(
+        NamModel::from_json_str(&file.to_string()),
+        "0.2.0",
+        "the Sequential before its children",
+    );
 }
 
 #[test]
@@ -1425,6 +1643,11 @@ fn a_nested_model_that_is_never_read_is_not_version_checked() {
     let mut file = fixture_json("reference_lstm.nam");
     file["config"]["condition_dsp"] = minimal_wavenet_with_version("0.4.0");
     NamModel::from_json_str(&file.to_string()).expect("stray condition_dsp is ignored");
+
+    // Likewise `models`, which only a Sequential reads.
+    let mut file = fixture_json("reference_lstm.nam");
+    file["config"]["models"] = serde_json::json!([minimal_wavenet_with_version("0.4.0")]);
+    NamModel::from_json_str(&file.to_string()).expect("stray models is ignored");
 }
 
 #[test]
@@ -1438,6 +1661,10 @@ fn deserializing_a_nam_model_directly_refuses_an_unsupported_version_too() {
     let mut nested = fixture_json("condition_dsp_mono.nam");
     nested["config"]["condition_dsp"]["version"] = "0.8.0".into();
     let err = serde_json::from_value::<NamModel>(nested).expect_err("nested 0.8.0");
+    assert!(err.to_string().contains("\"0.8.0\""), "{err}");
+
+    let err = serde_json::from_value::<NamModel>(with_sequential_child_version("0.8.0"))
+        .expect_err("Sequential child 0.8.0");
     assert!(err.to_string().contains("\"0.8.0\""), "{err}");
 
     serde_json::from_value::<NamModel>(minimal_wavenet_with_version("0.7.1"))

@@ -100,3 +100,21 @@ nam-rs, as the file's own version and as a nested model's. If it fails, the rang
 moved: update the two constants in `src/model.rs`, the tables, the message on
 `Error::UnsupportedVersion` and the "File versions" section of the crate doc together.
 The test skips when the binary is not built, so CI never runs it.
+
+Two more tests put files through the live binary, and skip without it, in the same way.
+Run them after moving the pin too:
+
+    cargo test --test crafted_files nam_core_gives_these_verdicts_on_the_sequential_load_rules
+    cargo test --test prewarm namcore_starts_a_sequential_short_of_settled_on_a_short_buffer
+
+The first holds NAM Core's verdict on each Sequential load rule, including the files it
+loads and nam-rs refuses. The second pins a difference nam-rs keeps on purpose: NAM Core
+prewarms a Sequential for a length that depends on the buffer size it is reset with, so
+with a short buffer it does not start settled. If that test fails, NAM Core has changed
+how it settles a chain, and "The reference for a chain" on `Sequential` needs reading
+again. The committed pair for `sequential_standard_linear_long.nam` holds the same
+difference at realistic size without the binary: if regenerating
+`expected_sequential_standard_linear_long_buffer_2048.json` brings it within the parity
+bounds of the settled file,
+`a_realistic_chain_starts_settled_where_namcore_reset_with_a_2048_buffer_does_not`
+says so.

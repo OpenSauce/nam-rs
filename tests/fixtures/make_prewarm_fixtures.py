@@ -66,7 +66,8 @@ temporary file, so no fixture is committed for it. nam-rs takes `-1` as no rate
 stated as well.
 
 The Linear models and the WaveNet conditioned by one come from
-`make_linear_fixtures.py`: run that first.
+`make_linear_fixtures.py`, and the Sequential ones from `make_sequential_fixtures.py`,
+which wraps the Linear ones: run those two first, in that order.
 
 Run from the repo root after building the oracle (tests/oracle/build.sh):
     python3 tests/fixtures/make_prewarm_fixtures.py
@@ -111,6 +112,12 @@ MODELS = [
     "reference_lstm.nam",
     "reference_lstm_standard.nam",
     "reference_standard.nam",
+    "sequential_lstm_linear.nam",
+    "sequential_nested.nam",
+    "sequential_standard_linear_long.nam",
+    "sequential_three.nam",
+    "sequential_unsettled.nam",
+    "sequential_wavenet_linear.nam",
     "slimmable_container.nam",
     "wavenet_condition_dsp.nam",
 ]
@@ -201,14 +208,20 @@ def make_condition_dsp_lstm():
 
 
 def check_lstm_has_sample_rate(name, model):
+    """Every LSTM in `model`, wherever it is nested, states its sample rate."""
     if model["architecture"] == "LSTM":
         if name == NO_RATE_LSTM:
             assert "sample_rate" not in model, f"{name}: meant to state no sample_rate"
         else:
             assert "sample_rate" in model, f"{name}: LSTM without sample_rate (see module doc)"
-    nested = model["config"].get("condition_dsp") if isinstance(model["config"], dict) else None
+    config = model["config"] if isinstance(model["config"], dict) else {}
+    nested = config.get("condition_dsp")
     if nested:
         check_lstm_has_sample_rate(f"{name} condition_dsp", nested)
+    for i, sub in enumerate(config.get("submodels", [])):
+        check_lstm_has_sample_rate(f"{name}#{i}", sub["model"])
+    for i, child in enumerate(config.get("models", [])):
+        check_lstm_has_sample_rate(f"{name} child {i}", child)
 
 
 def oracle_no_rate_lstm(td):
@@ -264,7 +277,6 @@ def main():
             counts[name] = prewarm_samples(path)
             if model["architecture"] == "SlimmableContainer":
                 for i, sub in enumerate(model["config"]["submodels"]):
-                    check_lstm_has_sample_rate(f"{name}#{i}", sub["model"])
                     sub_path = os.path.join(td, f"sub{i}.nam")
                     with open(sub_path, "w") as f:
                         json.dump(sub["model"], f)

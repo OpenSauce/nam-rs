@@ -104,8 +104,10 @@ fn dirty(model: &mut Model, input: &[f32], submodels: usize) {
 /// (model, input, number of submodels) covering every architecture: a deep WaveNet,
 /// a WaveNet with a multi-channel `condition_dsp`, a WaveNet conditioned by an LSTM,
 /// two LSTMs (one of which does not start settled), a mixed container, a
-/// real-size A2 container, a Linear with a bias and a WaveNet conditioned by one.
-const STATE_CASES: [(&str, &str, usize); 9] = [
+/// real-size A2 container, a Linear with a bias, a WaveNet conditioned by one, and
+/// three Sequential chains: a WaveNet then a Linear, an LSTM that does not start
+/// settled then a Linear, and one whose children are a container and another chain.
+const STATE_CASES: [(&str, &str, usize); 12] = [
     ("reference_standard.nam", "input_standard.json", 1),
     (
         "wavenet_condition_dsp.nam",
@@ -119,6 +121,9 @@ const STATE_CASES: [(&str, &str, usize); 9] = [
     ("namcore_a2.nam", "input_namcore_a2.json", 2),
     ("linear_short_bias.nam", "input.json", 1),
     ("condition_dsp_linear.nam", "input.json", 1),
+    ("sequential_wavenet_linear.nam", "input.json", 1),
+    ("sequential_unsettled.nam", "input_lstm.json", 1),
+    ("sequential_nested.nam", "input.json", 1),
 ];
 
 // ---------------------------------------------------------------------------
@@ -650,6 +655,415 @@ fn a_container_of_linear_submodels_matches_each_submodels_oracle() {
     }
 }
 
+/// (model, input, NAM Core oracle output) for the Sequential fixtures
+/// (`make_sequential_fixtures.py`): a WaveNet then a Linear, an LSTM then a Linear,
+/// a chain of three that states no sample rate of its own, a chain whose LSTM does
+/// not start settled, and a chain whose children are a container and another chain.
+const SEQUENTIAL_CASES: [(&str, &str, &str); 5] = [
+    (
+        "sequential_wavenet_linear.nam",
+        "input.json",
+        "expected_sequential_wavenet_linear.json",
+    ),
+    (
+        "sequential_lstm_linear.nam",
+        "input_lstm.json",
+        "expected_sequential_lstm_linear.json",
+    ),
+    (
+        "sequential_three.nam",
+        "input.json",
+        "expected_sequential_three.json",
+    ),
+    (
+        "sequential_unsettled.nam",
+        "input_lstm.json",
+        "expected_sequential_unsettled.json",
+    ),
+    (
+        "sequential_nested.nam",
+        "input.json",
+        "expected_sequential_nested.json",
+    ),
+];
+
+/// The children of a Sequential fixture, as the files they are.
+fn children(model_file: &str) -> Vec<NamModel> {
+    match parse(model_file).config {
+        ModelConfig::Sequential(cfg) => cfg.models,
+        other => panic!("{model_file}: expected a Sequential, got {other:?}"),
+    }
+}
+
+/// A Sequential matches NAM Core from sample 0: each child on the output of the one
+/// before it, and the chain settled as NAM Core's is once its prewarm has run long
+/// enough (the oracle's has; see `make_sequential_fixtures.py`).
+#[test]
+fn from_nam_sequential_matches_namcore_oracle_from_sample_zero() {
+    for (model, input, expected) in SEQUENTIAL_CASES {
+        let mut built = build(model);
+        assert!(matches!(built, Model::Sequential(_)), "{model}");
+        let got = run(&mut built, &load_samples(input));
+        let diff = common::assert_parity(model, &got, &load_samples(expected));
+        eprintln!("{model}: from_nam vs NAM Core from sample 0: {diff}");
+        assert!(
+            diff.max_err <= TOLERANCE,
+            "{model}: from_nam max error {} > {TOLERANCE} (all samples)",
+            diff.max_err
+        );
+    }
+}
+
+/// A chain is settled as a chain. Settling each child on its own against silence
+/// and then running them in series is a different start: a settled model with
+/// biases rests at a constant that is not zero, so the child behind it has that in
+/// its history, not silence. NAM Core prewarms the chain as one, and the oracle
+/// output tells the two apart.
+#[test]
+fn a_sequential_settles_as_a_chain_not_child_by_child() {
+    for (model_file, input_file, expected_file) in [SEQUENTIAL_CASES[0], SEQUENTIAL_CASES[3]] {
+        let want = load_samples(expected_file);
+        let mut signal = load_samples(input_file);
+        for child in children(model_file) {
+            Model::from_nam(&child)
+                .expect("build child")
+                .process_buffer(&mut signal);
+        }
+        let err = max_err(&signal, &want);
+        eprintln!("{model_file}: children settled one by one are {err:.3e} off the oracle");
+        assert!(
+            err > TOLERANCE,
+            "{model_file}: settling child by child unexpectedly matches the oracle ({err})"
+        );
+    }
+
+    // The difference is in how the chain starts, not in what it computes: once the
+    // last child's history holds only real output, the two agree. (Only for the
+    // chain without an LSTM, whose memory has an end.)
+    let (model_file, input_file, expected_file) = SEQUENTIAL_CASES[0];
+    let want = load_samples(expected_file);
+    let mut signal = load_samples(input_file);
+    for child in children(model_file) {
+        Model::from_nam(&child)
+            .expect("build child")
+            .process_buffer(&mut signal);
+    }
+    let rf = build(model_file).receptive_field();
+    let err = max_err(&signal[rf..], &want[rf..]);
+    assert!(
+        err <= TOLERANCE,
+        "{model_file}: {err} past the receptive field"
+    );
+}
+
+/// (model, an input for it) for every committed Sequential: the five above and the
+/// chain at realistic size, NAM's standard WaveNet then a 6000-tap Linear.
+const EVERY_SEQUENTIAL: [(&str, &str); 6] = [
+    ("sequential_wavenet_linear.nam", "input.json"),
+    ("sequential_lstm_linear.nam", "input_lstm.json"),
+    ("sequential_three.nam", "input.json"),
+    ("sequential_unsettled.nam", "input_lstm.json"),
+    ("sequential_nested.nam", "input.json"),
+    (
+        "sequential_standard_linear_long.nam",
+        "input_namcore_a2.json",
+    ),
+];
+
+/// The promise of `prewarm_samples()`: that much silence settles the model. A host
+/// that builds without prewarm and pushes it itself lands exactly where `from_nam`
+/// does. For a chain the length is what the children need for their own state plus
+/// the chain's receptive field, so that each child's history fills with the resting
+/// output of the one before it.
+///
+/// Checked on every Sequential fixture, and on a container whose submodels are
+/// chains, where the length is the active submodel's.
+#[test]
+fn prewarm_samples_of_silence_settle_a_sequential() {
+    // A few hundred samples tell two states apart, and keep the 6000-tap chain cheap.
+    const PROBE: usize = 512;
+    for (model_file, input_file) in EVERY_SEQUENTIAL {
+        let input = &load_samples(input_file)[..PROBE];
+        let mut settled = build(model_file);
+        let silence = settled.prewarm_samples();
+        let want = run(&mut settled, input);
+
+        let mut by_hand = build_without_prewarm(model_file);
+        assert_eq!(by_hand.prewarm_samples(), silence);
+        run(&mut by_hand, &vec![0.0; silence]);
+        assert_eq!(
+            run(&mut by_hand, input),
+            want,
+            "{model_file}: without prewarm + {silence} samples of silence != from_nam"
+        );
+
+        // `prewarm()` pushes the same silence. (Not repeated on the long chain,
+        // which takes a second to build in a debug build.)
+        if model_file != REALISTIC_CHAIN {
+            let mut prewarmed = build_without_prewarm(model_file);
+            prewarmed.prewarm();
+            assert_eq!(
+                run(&mut prewarmed, input),
+                want,
+                "{model_file}: without prewarm + prewarm() != from_nam"
+            );
+        }
+    }
+
+    let files = ["sequential_unsettled.nam", "sequential_wavenet_linear.nam"];
+    let container = serde_json::json!({
+        "version": "0.7.0",
+        "architecture": "SlimmableContainer",
+        "sample_rate": 48000,
+        "config": { "submodels": [
+            { "max_value": 0.5, "model": load_json(files[0]) },
+            { "max_value": 1.0, "model": load_json(files[1]) },
+        ]},
+        "weights": [],
+    });
+    let nam = NamModel::from_json_str(&container.to_string()).expect("parse container");
+    let input = &load_samples("input.json")[..PROBE];
+    for (i, file) in files.into_iter().enumerate() {
+        let mut settled = Model::from_nam(&nam).expect("build container");
+        select(&mut settled, i);
+        let silence = settled.prewarm_samples();
+        assert_eq!(silence, build(file).prewarm_samples(), "submodel {i}");
+        let want = run(&mut settled, input);
+
+        let mut by_hand = Model::from_nam_without_prewarm(&nam).expect("build container");
+        select(&mut by_hand, i);
+        run(&mut by_hand, &vec![0.0; silence]);
+        assert_eq!(
+            run(&mut by_hand, input),
+            want,
+            "container submodel {i} ({file}): without prewarm + {silence} samples of \
+             silence != from_nam"
+        );
+    }
+}
+
+/// A settled chain stays where it is under more silence, and NAM Core's own count
+/// does not get a chain there.
+///
+/// That count is the sum of what the children need for their own state, which is
+/// `prewarm_samples()` less the chain's receptive field. After it the Linear behind
+/// the WaveNet still holds the end of the WaveNet's startup transient. NAM Core
+/// rounds the count up to a whole buffer, and settles only when that happens to be
+/// long enough
+/// (`a_realistic_chain_starts_settled_where_namcore_reset_with_a_2048_buffer_does_not`).
+#[test]
+fn a_sequential_is_settled_by_its_prewarm_length_and_not_by_namcores_count() {
+    // The chains without an LSTM, whose state is exactly their recent input.
+    for model_file in ["sequential_wavenet_linear.nam", "sequential_nested.nam"] {
+        let input = load_samples("input.json");
+        let mut settled = build(model_file);
+        let silence = settled.prewarm_samples();
+        let want = run(&mut settled, &input);
+
+        let mut longer = build_without_prewarm(model_file);
+        run(&mut longer, &vec![0.0; 3 * silence + 17]);
+        assert_eq!(
+            run(&mut longer, &input),
+            want,
+            "{model_file}: more silence moved a settled chain"
+        );
+    }
+
+    let model_file = "sequential_wavenet_linear.nam";
+    let input = load_samples("input.json");
+    let want = run(&mut build(model_file), &input);
+    let mut short = build_without_prewarm(model_file);
+    let namcore_count = short.prewarm_samples() - short.receptive_field();
+    run(&mut short, &vec![0.0; namcore_count]);
+    let err = max_err(&run(&mut short, &input), &want);
+    eprintln!(
+        "{model_file}: {namcore_count} samples of silence leave the chain {err:.3e} off settled"
+    );
+    assert!(
+        err > TOLERANCE,
+        "{model_file}: NAM Core's count of silence alone unexpectedly settles the chain"
+    );
+}
+
+/// The chain at the size a real one has: NAM's standard WaveNet, then a 6000-tap
+/// impulse response.
+const REALISTIC_CHAIN: &str = "sequential_standard_linear_long.nam";
+
+/// The buffer the NAM plugin resets a model with when it loads one.
+const PLUGIN_BUFFER: usize = 2048;
+
+/// The reference for a chain is the settled chain, and for this one the two NAM
+/// Core outputs tell the settled start from the other.
+///
+/// **Settled.** NAM Core reset with a buffer at least as long as the chain's
+/// prewarm length. The harness resets with one buffer as long as its input, and the
+/// 12288 samples it was given are more than the 10091 this chain needs, so NAM Core
+/// pushed 12288 samples of silence. nam-rs matches that from the first sample. (So
+/// does the Python trainer's forward pass, which pads the chain as a whole by its
+/// receptive field: run on the trainer's `main`, outside this suite.)
+///
+/// **Reset with a 2048-sample buffer**, as the NAM plugin resets a model when it
+/// loads one. NAM Core pushes its count of 4093 rounded up to 4096 samples of
+/// silence, so the impulse response starts with the end of the WaveNet's startup
+/// transient in its history. nam-rs, which starts settled, is outside the parity
+/// bounds against that output.
+///
+/// A host that wants NAM Core's start can have it: build without prewarm, then push
+/// silence for NAM Core's count (`prewarm_samples()` less `receptive_field()`)
+/// rounded up to a whole number of its buffers. That reproduces the 2048-buffer
+/// output within the bounds, and shows how long the two starts stay apart.
+#[test]
+fn a_realistic_chain_starts_settled_where_namcore_reset_with_a_2048_buffer_does_not() {
+    let settled_want = load_samples("expected_sequential_standard_linear_long.json");
+    let short_buffer_want =
+        load_samples("expected_sequential_standard_linear_long_buffer_2048.json");
+    assert_eq!(short_buffer_want.len(), PLUGIN_BUFFER);
+    // The opening of the input: what the settled reference was kept for.
+    let input = &load_samples("input_namcore_a2.json")[..settled_want.len()];
+
+    let mut settled = build(REALISTIC_CHAIN);
+    let namcore_count = settled.prewarm_samples() - settled.receptive_field();
+    let pushed = namcore_count.div_ceil(PLUGIN_BUFFER) * PLUGIN_BUFFER;
+    assert!(
+        pushed < settled.prewarm_samples() - 1,
+        "{pushed} samples would settle the chain"
+    );
+
+    // How many samples are more than 1e-4 apart, and the last of them.
+    let over = |got: &[f32], want: &[f32]| -> (usize, Option<usize>) {
+        let off = |(g, w): (&f32, &f32)| (g - w).abs() > 1e-4;
+        (
+            got.iter().zip(want).filter(|&pair| off(pair)).count(),
+            got.iter().zip(want).rposition(off),
+        )
+    };
+
+    // The settled start.
+    let ours = run(&mut settled, input);
+    let diff = common::assert_parity(REALISTIC_CHAIN, &ours, &settled_want);
+    eprintln!("{REALISTIC_CHAIN}: from_nam vs settled NAM Core from sample 0: {diff}");
+    assert!(
+        diff.max_err <= TOLERANCE,
+        "{REALISTIC_CHAIN}: from_nam max error {} > {TOLERANCE} (all samples)",
+        diff.max_err
+    );
+
+    // Not NAM Core's start on the plugin's buffer.
+    let diff = common::diff(&ours[..PLUGIN_BUFFER], &short_buffer_want);
+    let (count, last) = over(&ours[..PLUGIN_BUFFER], &short_buffer_want);
+    eprintln!(
+        "{REALISTIC_CHAIN}: from_nam vs NAM Core reset with a {PLUGIN_BUFFER}-sample buffer, \
+         first {PLUGIN_BUFFER} samples: {diff}; {count} samples over 1e-4, the last at {last:?}"
+    );
+    assert!(
+        !diff.within_bounds(),
+        "NAM Core now starts this chain settled on a {PLUGIN_BUFFER}-sample buffer: {diff}"
+    );
+
+    // That start, reproduced: zero-filled, then NAM Core's own count of silence in
+    // whole buffers.
+    let mut recipe = build_without_prewarm(REALISTIC_CHAIN);
+    run(&mut recipe, &vec![0.0; pushed]);
+    let reproduced = run(&mut recipe, input);
+    let diff = common::assert_parity(
+        "NAM Core's start, reproduced",
+        &reproduced[..PLUGIN_BUFFER],
+        &short_buffer_want,
+    );
+    eprintln!(
+        "{REALISTIC_CHAIN}: without prewarm + {pushed} samples of silence vs NAM Core \
+         reset with a {PLUGIN_BUFFER}-sample buffer: {diff}"
+    );
+
+    // How long the two starts stay apart: the reproduced one against NAM Core's
+    // settled one. They come back together well inside the chain's receptive
+    // field, once the startup transient has left the impulse response's history.
+    let diff = common::diff(&reproduced, &settled_want);
+    let (count, last) = over(&reproduced, &settled_want);
+    eprintln!(
+        "{REALISTIC_CHAIN}: NAM Core's {PLUGIN_BUFFER}-buffer start vs its settled one over \
+         {} samples: {diff}; {count} samples over 1e-4, the last at {last:?}",
+        input.len()
+    );
+    let last = last.expect("the two starts differ");
+    assert!(
+        (PLUGIN_BUFFER..input.len() - 256).contains(&last),
+        "the two starts should differ past the first buffer and agree again before the \
+         end of these {} samples, but the last sample over 1e-4 is {last}",
+        input.len()
+    );
+}
+
+/// A Sequential's receptive field is that of the chain as one filter: each child's
+/// reach added up, plus the current sample. An LSTM child adds nothing.
+#[test]
+fn a_sequential_receptive_field_is_the_reach_of_the_whole_chain() {
+    let rf = |file: &str| build(file).receptive_field();
+    assert_eq!(rf("linear_short.nam"), 61);
+    assert_eq!(rf("linear_short_bias.nam"), 64);
+    assert_eq!(rf("reference_lstm.nam"), 0);
+
+    assert_eq!(
+        rf("sequential_wavenet_linear.nam"),
+        (rf("reference.nam") - 1) + (61 - 1) + 1
+    );
+    assert_eq!(rf("sequential_lstm_linear.nam"), 64);
+    assert_eq!(
+        rf("sequential_three.nam"),
+        (rf("reference.nam") - 1) + (64 - 1) + 1
+    );
+    // The container child runs its last submodel, `reference.nam`.
+    assert_eq!(
+        rf("sequential_nested.nam"),
+        (rf("reference.nam") - 1) + (64 - 1) + (rf("leaky_wavenet.nam") - 1) + 1
+    );
+}
+
+/// Sequential submodels in a container: each selection reproduces the NAM Core
+/// oracle output of that chain run on its own, as a container's output is its active
+/// submodel's. Every submodel is settled, as a chain, at load.
+#[test]
+fn a_container_of_sequential_submodels_matches_each_chains_oracle() {
+    let submodels = [&SEQUENTIAL_CASES[3], &SEQUENTIAL_CASES[0]];
+    let container = serde_json::json!({
+        "version": "0.7.0",
+        "architecture": "SlimmableContainer",
+        "sample_rate": 48000,
+        "config": { "submodels": [
+            { "max_value": 0.5, "model": load_json(submodels[0].0) },
+            { "max_value": 1.0, "model": load_json(submodels[1].0) },
+        ]},
+        "weights": [],
+    });
+    let nam = NamModel::from_json_str(&container.to_string()).expect("parse container");
+
+    for (i, (model_file, input_file, expected_file)) in submodels.into_iter().enumerate() {
+        let input = load_samples(input_file);
+        let want = load_samples(expected_file);
+        let mut model = Model::from_nam(&nam).expect("build container");
+        select(&mut model, i);
+        assert_eq!(
+            model.prewarm_samples(),
+            build(model_file).prewarm_samples(),
+            "submodel {i}"
+        );
+        let got = run(&mut model, &input);
+        let diff = common::assert_parity(
+            &format!("container submodel {i} ({model_file})"),
+            &got,
+            &want,
+        );
+        assert!(diff.max_err <= TOLERANCE, "submodel {i}: {diff}");
+
+        // And after other audio and a switch away and back with a reset.
+        dirty(&mut model, &input, 2);
+        let slim = model.as_slimmable_mut().expect("is slimmable");
+        slim.select(1 - i);
+        slim.select_and_reset(i);
+        assert_eq!(run(&mut model, &input), got, "submodel {i} after a reset");
+    }
+}
+
 /// torch's training forward pre-pads its input with zeros, which is the same thing as
 /// settling against silence. A `from_nam` model therefore matches the torch fixtures
 /// from sample 0 too, where `tests/parity.rs` has to skip the receptive field.
@@ -769,7 +1183,9 @@ fn reset_is_bit_identical_to_rerunning_prewarm() {
 fn prewarm_on_a_settled_model_changes_nothing() {
     for (model_file, input_file, submodels) in STATE_CASES {
         let input = load_samples(input_file);
-        let recurrent = model_file.contains("lstm") || model_file == "slimmable_container.nam";
+        let recurrent = model_file.contains("lstm")
+            || model_file == "slimmable_container.nam"
+            || model_file == "sequential_unsettled.nam";
         for i in 0..submodels {
             let mut plain = build(model_file);
             select(&mut plain, i);
@@ -821,6 +1237,17 @@ fn without_prewarm_matches_the_zero_init_oracle_from_sample_zero() {
             "lstm_unsettled.nam",
             "input_lstm.json",
             "expected_lstm_unsettled_zero_init.json",
+        ),
+        // A chain with prewarm off: every child starts zero-filled.
+        (
+            "sequential_wavenet_linear.nam",
+            "input.json",
+            "expected_sequential_wavenet_linear_zero_init.json",
+        ),
+        (
+            "sequential_unsettled.nam",
+            "input_lstm.json",
+            "expected_sequential_unsettled_zero_init.json",
         ),
     ] {
         let input = load_samples(input);
@@ -978,7 +1405,30 @@ fn raw_constructors_plus_prewarm_equal_from_nam() {
 /// buffer of the host's size, which settles the model only if that buffer is long
 /// enough. This crate reports, and pushes, the half second it gives a 48 kHz file.
 /// See `namcore_pushes_one_host_buffer_through_an_lstm_stating_no_sample_rate`.
-const PREWARM_LENGTH_DIFFERENCES: [(&str, usize); 1] = [("lstm_unsettled_no_rate.nam", 24_000)];
+///
+/// A Sequential: NAM Core reports the sum of what its children need for their own
+/// state, and pushes that rounded up to a whole buffer of the host's size. That
+/// settles the chain only if the buffer is long enough, because a child behind
+/// another rests against that one's output, and its history has to fill with it.
+/// This crate reports, and pushes, what does settle the chain: the same sum plus the
+/// chain's receptive field. NAM Core's figure is each of these less that receptive
+/// field, which `prewarm_samples_match_namcore` checks: it is what a host needs to
+/// reproduce NAM Core's start, and what a chain nested in a chain is counted as. See
+/// `a_realistic_chain_starts_settled_where_namcore_reset_with_a_2048_buffer_does_not`.
+const PREWARM_LENGTH_DIFFERENCES: [(&str, usize); 7] = [
+    ("lstm_unsettled_no_rate.nam", 24_000),
+    // 23 for the WaveNet, and a receptive field of 22 + 60 + 1.
+    ("sequential_wavenet_linear.nam", 23 + 83),
+    // 24000 for the LSTM, and the Linear's 64 taps.
+    ("sequential_lstm_linear.nam", 24_000 + 64),
+    // 23 and 24000, and a receptive field of 22 + 63 + 1.
+    ("sequential_three.nam", 24_023 + 86),
+    ("sequential_unsettled.nam", 24_000 + 64),
+    // 23 and 36 for the two WaveNets, and a receptive field of 22 + 63 + 35 + 1.
+    ("sequential_nested.nam", 59 + 121),
+    // 4093 for the WaveNet, and a receptive field of 4092 + 5999 + 1.
+    ("sequential_standard_linear_long.nam", 4_093 + 10_092),
+];
 
 /// `prewarm_samples()` equals NAMCore's `GetPrewarmSamples()` for every fixture model,
 /// and for each container submodel once selected, but for the differences listed in
@@ -998,11 +1448,19 @@ fn prewarm_samples_match_namcore() {
             namcore, ours,
             "{key}: NAM Core now reports the same count, so the exception can go"
         );
+        let model = build(key);
         assert_eq!(
-            build(key).prewarm_samples(),
+            model.prewarm_samples(),
             ours,
             "{key}: prewarm_samples() (NAM Core reports {namcore})"
         );
+        if matches!(model, Model::Sequential(_)) {
+            assert_eq!(
+                ours - model.receptive_field(),
+                namcore,
+                "{key}: prewarm_samples() less receptive_field() is NAM Core's count"
+            );
+        }
     }
 
     for (key, &want) in &counts {
@@ -1176,5 +1634,49 @@ fn real_a2_captures_match_namcore_oracle_from_sample_zero() {
         "{} of {checked} real captures outside the parity bounds:\n{}",
         failures.len(),
         failures.join("\n")
+    );
+}
+
+/// NAM Core prewarms a Sequential for the sum of its children's prewarm lengths,
+/// rounded up to a whole buffer, and the harness makes the buffer as long as the
+/// input. So a short input shows what a host with a short buffer gets: for
+/// `sequential_wavenet_linear.nam` 32 samples cover the WaveNet's 23 but not the 60
+/// samples of history the Linear behind it then needs, and NAM Core's opening
+/// samples are not the ones it gives with a long buffer.
+///
+/// nam-rs has one start, the settled one, which is NAM Core's whenever its buffer is
+/// long enough. This pins the difference, so that a NAM Core that starts settled on
+/// any buffer shows up here when the pin moves. Skips when the oracle binary is not
+/// built (e.g. CI).
+#[test]
+fn namcore_starts_a_sequential_short_of_settled_on_a_short_buffer() {
+    let (model_file, input_file, expected_file) = SEQUENTIAL_CASES[0];
+    let input = load_samples(input_file);
+    let model = build(model_file);
+    // Longer than NAM Core's count, shorter than what the chain needs.
+    let short = 32;
+    assert!(model.prewarm_samples() - model.receptive_field() <= short);
+    assert!(short < model.prewarm_samples() - 1);
+
+    let path = fixture(model_file);
+    let (Some(short_buffer), Some(long_buffer)) = (
+        run_oracle(&path, &input[..short], false),
+        run_oracle(&path, &input, false),
+    ) else {
+        eprintln!("skip: oracle binary not built");
+        return;
+    };
+    assert_eq!(long_buffer, load_samples(expected_file), "the fixture");
+
+    let ours = run(&mut build(model_file), &input[..short]);
+    let settled = common::assert_parity("long buffer", &ours, &long_buffer[..short]);
+    let unsettled = common::diff(&ours, &short_buffer);
+    eprintln!(
+        "{model_file}, first {short} samples: against NAM Core with a long buffer \
+         {settled}; with a {short}-sample buffer {unsettled}"
+    );
+    assert!(
+        unsettled.max_err > TOLERANCE,
+        "NAM Core now starts this chain settled on a {short}-sample buffer: {unsettled}"
     );
 }

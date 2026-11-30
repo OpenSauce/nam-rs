@@ -225,8 +225,10 @@ fn slimmable_process_and_select_do_not_allocate() {
 
 /// A WaveNet with a dilated head, a WaveNet with a nested condition_dsp, a WaveNet
 /// conditioned by an LSTM, an LSTM, a container (an LSTM and two WaveNets), a Linear,
-/// and a WaveNet conditioned by a Linear: every shape state can take.
-const STATEFUL_FIXTURES: [&str; 7] = [
+/// a WaveNet conditioned by a Linear, and two Sequential chains (an LSTM then a Linear
+/// that settles with the LSTM's resting output in its history; a container then
+/// another chain): every shape state can take.
+const STATEFUL_FIXTURES: [&str; 9] = [
     "a2_head_dilation.nam",
     "wavenet_condition_dsp.nam",
     "condition_dsp_lstm.nam",
@@ -234,6 +236,8 @@ const STATEFUL_FIXTURES: [&str; 7] = [
     "slimmable_container.nam",
     "linear_long.nam",
     "condition_dsp_linear.nam",
+    "sequential_unsettled.nam",
+    "sequential_nested.nam",
 ];
 
 fn parse_fixture(name: &str) -> NamModel {
@@ -242,6 +246,94 @@ fn parse_fixture(name: &str) -> NamModel {
         .join(name);
     let json = std::fs::read_to_string(path).expect("fixture");
     NamModel::from_json_str(&json).expect("parse model")
+}
+
+/// A fixture model as raw JSON, for nesting in a file assembled by a test.
+fn fixture_json(name: &str) -> serde_json::Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    let json = std::fs::read_to_string(path).expect("fixture");
+    serde_json::from_str(&json).expect("fixture model must be JSON")
+}
+
+/// Every committed Sequential: a WaveNet then a Linear, an LSTM then a Linear, one of
+/// each, a chain whose LSTM does not start settled, and a container then a chain.
+const SEQUENTIAL_FIXTURES: [&str; 5] = [
+    "sequential_wavenet_linear.nam",
+    "sequential_lstm_linear.nam",
+    "sequential_three.nam",
+    "sequential_unsettled.nam",
+    "sequential_nested.nam",
+];
+
+#[test]
+fn sequential_process_and_reset_do_not_allocate() {
+    // A chain passes one block through its children in place, so it has no buffer
+    // of its own to grow: both entry points and both resets, on a chain from each
+    // constructor, with no warm-up call outside the guard.
+    for name in SEQUENTIAL_FIXTURES {
+        let nam = parse_fixture(name);
+        let mut buffer = vec![0.0_f32; 2100]; // > MAX_BLOCK
+        for mut m in [
+            Model::from_nam(&nam).expect("build chain"),
+            Model::from_nam_without_prewarm(&nam).expect("build chain"),
+        ] {
+            assert!(matches!(m, Model::Sequential(_)), "{name}");
+            assert_no_alloc(|| {
+                m.process_buffer(&mut buffer);
+                for s in buffer.iter_mut().take(300) {
+                    *s = m.process_sample(*s);
+                }
+                m.process_buffer(&mut buffer);
+                m.reset();
+                m.process_buffer(&mut buffer);
+                let _ = m.process_sample(0.5);
+                m.reset_without_prewarm();
+                m.process_buffer(&mut buffer);
+                m.reset();
+                // The accessors are plain reads.
+                let _ = (m.prewarm_samples(), m.receptive_field());
+                let _ = (m.expected_sample_rate(), m.loudness());
+            });
+        }
+    }
+}
+
+#[test]
+fn a_container_of_sequential_submodels_switches_without_allocating() {
+    // A chain nested the other way: as a container's submodel. Switching to one
+    // with a reset copies back the settled state of every child of that chain.
+    let container = serde_json::json!({
+        "version": "0.7.0",
+        "architecture": "SlimmableContainer",
+        "sample_rate": 48000,
+        "config": { "submodels": [
+            { "max_value": 0.5, "model": fixture_json("sequential_unsettled.nam") },
+            { "max_value": 1.0, "model": fixture_json("sequential_nested.nam") },
+        ]},
+        "weights": [],
+    });
+    let nam = NamModel::from_json_str(&container.to_string()).expect("parse container");
+    let mut buffer = vec![0.0_f32; 2100]; // > MAX_BLOCK
+    for mut m in [
+        Model::from_nam(&nam).expect("build container"),
+        Model::from_nam_without_prewarm(&nam).expect("build container"),
+    ] {
+        assert_no_alloc(|| {
+            for i in [0, 1, 0, 1] {
+                m.as_slimmable_mut().unwrap().select_and_reset(i);
+                m.process_buffer(&mut buffer);
+                let _ = m.process_sample(0.5);
+            }
+            m.as_slimmable_mut().unwrap().set_slim_size(0.0);
+            m.process_buffer(&mut buffer);
+            m.reset();
+            m.process_buffer(&mut buffer);
+            m.reset_without_prewarm();
+            m.prewarm();
+        });
+    }
 }
 
 #[test]

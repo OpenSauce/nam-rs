@@ -49,7 +49,10 @@ impl Lstm {
     pub fn new(model: &NamModel) -> Result<Self, Error> {
         let cfg = match &model.config {
             ModelConfig::Lstm(cfg) => cfg,
-            ModelConfig::WaveNet(_) | ModelConfig::Linear(_) | ModelConfig::Slimmable(_) => {
+            ModelConfig::WaveNet(_)
+            | ModelConfig::Linear(_)
+            | ModelConfig::Slimmable(_)
+            | ModelConfig::Sequential(_) => {
                 return Err(Error::UnsupportedArchitecture(model.architecture.clone()))
             }
         };
@@ -213,8 +216,8 @@ impl Lstm {
     /// is never told a buffer size. The half second gives the state NAM Core itself
     /// reaches with a long buffer, so the two match from the first sample there and
     /// differ, over the opening samples, where NAM Core has not settled. The NAM
-    /// plugin resets its models with a fixed buffer of 2048 samples, not the host's
-    /// block size.
+    /// plugin resets its models with a buffer of 2048 samples at the host's rate,
+    /// not the host's block size.
     ///
     /// It shows only on a file whose stored initial state is not already settled,
     /// and the trainer exports a settled one. To reproduce NAM Core at a given

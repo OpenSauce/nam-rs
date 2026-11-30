@@ -280,7 +280,9 @@
 //!
 //! Only the vectorized `tanh` and `sigmoid` change the result: by under `1e-6` on the
 //! fixture models driven at 0 dBFS, with the measured error against the reference
-//! unchanged.
+//! unchanged. They need arithmetic that rounds every step to `f32`, which x87 does
+//! not give, so a 32-bit x86 build without SSE2 (an `i586-*` target) uses `std`'s
+//! `tanh` and `exp` instead.
 //!
 //! ## Attribution
 //!

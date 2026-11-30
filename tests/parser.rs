@@ -98,7 +98,7 @@ fn parses_minimal_wavenet_config() {
     assert_eq!(layer.kernel_sizes[0], 3);
     assert_eq!(layer.dilations, vec![1, 2]);
     assert!(
-        matches!(&layer.activations[0], nam_rs::ActivationSpec::Named { name, negative_slope: None } if name == "Tanh"),
+        matches!(&layer.activations[0], nam_rs::ActivationSpec::Named { name, negative_slope: None, .. } if name == "Tanh"),
         "got {:?}",
         layer.activations[0]
     );
@@ -455,7 +455,7 @@ fn first_layer_activation(json: &str) -> ActivationSpec {
 fn activation_bare_string_parses() {
     let a = first_layer_activation(&wavenet_with_activation(r#""LeakyReLU""#));
     assert!(
-        matches!(a, ActivationSpec::Named { name, negative_slope: None } if name == "LeakyReLU")
+        matches!(a, ActivationSpec::Named { name, negative_slope: None, .. } if name == "LeakyReLU")
     );
 }
 
@@ -463,7 +463,7 @@ fn activation_bare_string_parses() {
 fn activation_dict_default_slope_parses() {
     let a = first_layer_activation(&wavenet_with_activation(r#"{"type":"LeakyReLU"}"#));
     assert!(
-        matches!(a, ActivationSpec::Named { name, negative_slope: None } if name == "LeakyReLU")
+        matches!(a, ActivationSpec::Named { name, negative_slope: None, .. } if name == "LeakyReLU")
     );
 }
 
@@ -476,6 +476,7 @@ fn activation_dict_explicit_slope_parses() {
         ActivationSpec::Named {
             name,
             negative_slope: Some(s),
+            ..
         } => {
             assert_eq!(name, "LeakyReLU");
             assert!((s - 0.1).abs() < 1e-6);
@@ -519,7 +520,7 @@ fn activation_dict_null_slope_uses_default() {
         r#"{"type":"LeakyReLU","negative_slope":null}"#,
     ));
     assert!(
-        matches!(a, ActivationSpec::Named { name, negative_slope: None } if name == "LeakyReLU")
+        matches!(a, ActivationSpec::Named { name, negative_slope: None, .. } if name == "LeakyReLU")
     );
 }
 

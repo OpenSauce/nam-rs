@@ -674,3 +674,291 @@ fn real_captures_metadata_matches_the_typed_schema() {
     }
     eprintln!("real capture metadata: checked {checked} file(s)");
 }
+
+// --- Loaders: `from_file`, `from_json_str`, `from_slice`, `from_reader` ---
+//
+// All four must behave identically on the same input: a caller's choice of loader
+// reflects only what form the `.nam` arrived in, never what happens to it.
+
+fn fixture_path(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+/// Writes `bytes` to a scratch file for the `from_file` leg. `name` must be unique
+/// per call site: tests run in parallel and share the directory.
+fn scratch_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::write(&path, bytes).expect("write scratch file");
+    path
+}
+
+/// `NamModel` and `Error` are not `PartialEq`; their `Debug` output is a faithful
+/// stand-in, and for a JSON error it includes the message, line and column.
+fn outcome(result: Result<NamModel, Error>) -> String {
+    match result {
+        Ok(model) => format!("Ok({model:?})"),
+        Err(err) => format!("Err({err:?})"),
+    }
+}
+
+/// Runs every loader over the same JSON text, asserts each one agrees with
+/// `from_json_str`, and returns the `from_json_str` result they all matched.
+fn assert_every_loader_agrees(label: &str, json: &str) -> Result<NamModel, Error> {
+    let want = outcome(NamModel::from_json_str(json));
+
+    let got = outcome(NamModel::from_slice(json.as_bytes()));
+    assert_eq!(
+        got, want,
+        "{label}: from_slice disagrees with from_json_str"
+    );
+
+    let got = outcome(NamModel::from_reader(json.as_bytes()));
+    assert_eq!(
+        got, want,
+        "{label}: from_reader disagrees with from_json_str"
+    );
+
+    let path = scratch_file(&format!("loader_agreement_{label}.nam"), json.as_bytes());
+    let got = outcome(NamModel::from_file(&path));
+    assert_eq!(got, want, "{label}: from_file disagrees with from_json_str");
+
+    NamModel::from_json_str(json)
+}
+
+#[test]
+fn from_slice_parses_a_nam_file_from_bytes() {
+    let bytes = std::fs::read(fixture_path("reference.nam")).expect("read fixture");
+    let model = NamModel::from_slice(&bytes).expect("parse from bytes");
+
+    assert_eq!(model.architecture, "WaveNet");
+    assert!(!model.weights.is_empty());
+    let text = std::str::from_utf8(&bytes).expect("fixture is UTF-8");
+    assert_eq!(
+        outcome(Ok(model)),
+        outcome(NamModel::from_json_str(text)),
+        "from_slice must build the same model as from_json_str"
+    );
+}
+
+#[test]
+fn from_reader_parses_a_nam_file_from_a_reader() {
+    let path = fixture_path("reference_lstm.nam");
+    let file = std::fs::File::open(&path).expect("open fixture");
+    let model = NamModel::from_reader(file).expect("parse from reader");
+
+    assert_eq!(model.architecture, "LSTM");
+    let text = std::fs::read_to_string(&path).expect("read fixture");
+    assert_eq!(
+        outcome(Ok(model)),
+        outcome(NamModel::from_json_str(&text)),
+        "from_reader must build the same model as from_json_str"
+    );
+}
+
+#[test]
+fn from_reader_accepts_a_borrowed_reader() {
+    // `&mut R` is itself a reader, so a caller can keep ownership of theirs.
+    let mut cursor = std::io::Cursor::new(MINIMAL_WAVENET.as_bytes());
+    let model = NamModel::from_reader(&mut cursor).expect("parse from &mut reader");
+    assert_eq!(model.architecture, "WaveNet");
+    assert_eq!(cursor.position(), MINIMAL_WAVENET.len() as u64);
+}
+
+/// Hands out at most one byte per `read`, as a slow socket might.
+struct OneByteAtATime<'a>(&'a [u8]);
+
+impl std::io::Read for OneByteAtATime<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match (self.0.split_first(), buf.first_mut()) {
+            (Some((&byte, rest)), Some(slot)) => {
+                *slot = byte;
+                self.0 = rest;
+                Ok(1)
+            }
+            _ => Ok(0),
+        }
+    }
+}
+
+#[test]
+fn from_reader_survives_short_reads() {
+    let model = NamModel::from_reader(OneByteAtATime(MINIMAL_WAVENET.as_bytes()))
+        .expect("parse across short reads");
+    assert_eq!(
+        outcome(Ok(model)),
+        outcome(NamModel::from_json_str(MINIMAL_WAVENET))
+    );
+}
+
+#[test]
+fn every_loader_parses_valid_input_identically() {
+    for (label, json) in [
+        ("valid_wavenet", MINIMAL_WAVENET),
+        ("valid_lstm", MINIMAL_LSTM),
+        ("valid_with_metadata", WITH_METADATA),
+    ] {
+        assert_every_loader_agrees(label, json).expect("valid input parses");
+    }
+}
+
+#[test]
+fn every_loader_returns_the_same_error_for_malformed_json() {
+    let truncated = &MINIMAL_WAVENET[..MINIMAL_WAVENET.len() / 2];
+    let wrong_type = MINIMAL_WAVENET.replace("\"channels\": 2", "\"channels\": \"lots\"");
+    let missing_field = MINIMAL_WAVENET.replace("\"version\": \"0.5.4\",", "");
+    let trailing = format!("{MINIMAL_WAVENET} trailing");
+    // Not a string, so the architecture pre-check has nothing to name and the typed
+    // parse reports it.
+    let numeric_architecture = MINIMAL_WAVENET.replace("\"WaveNet\"", "7");
+
+    for (label, json) in [
+        ("not_json", "{ not json"),
+        ("empty", ""),
+        ("not_an_object", "[1, 2, 3]"),
+        ("truncated", truncated),
+        ("wrong_type", wrong_type.as_str()),
+        ("missing_field", missing_field.as_str()),
+        ("trailing", trailing.as_str()),
+        ("numeric_architecture", numeric_architecture.as_str()),
+    ] {
+        let err = assert_every_loader_agrees(label, json).expect_err(label);
+        assert!(
+            matches!(err, Error::Json(_)),
+            "{label}: expected Error::Json, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn every_loader_returns_unsupported_architecture_for_an_unknown_one() {
+    let json = MINIMAL_WAVENET.replace("\"WaveNet\"", "\"Transformer\"");
+
+    let err = assert_every_loader_agrees("unknown_architecture", &json).unwrap_err();
+    assert!(matches!(
+        err,
+        Error::UnsupportedArchitecture(architecture) if architecture == "Transformer"
+    ));
+
+    // Spelled out per loader as well, so a regression names the loader that broke.
+    for (loader, err) in [
+        (
+            "from_slice",
+            NamModel::from_slice(json.as_bytes()).unwrap_err(),
+        ),
+        (
+            "from_reader",
+            NamModel::from_reader(json.as_bytes()).unwrap_err(),
+        ),
+    ] {
+        assert!(
+            matches!(&err, Error::UnsupportedArchitecture(a) if a == "Transformer"),
+            "{loader}: expected UnsupportedArchitecture, got {err:?}"
+        );
+    }
+}
+
+/// `MINIMAL_WAVENET` with a lone `0xFF` — never valid in UTF-8 — inside a string.
+fn wavenet_with_invalid_utf8_in_a_string() -> Vec<u8> {
+    let mut bytes = MINIMAL_WAVENET.as_bytes().to_vec();
+    let at = MINIMAL_WAVENET.find("0.5.4").expect("version string");
+    bytes[at] = 0xFF;
+    bytes
+}
+
+#[test]
+fn from_slice_rejects_invalid_utf8_as_a_json_error() {
+    // Inside a string, where a lossy conversion would have let it through...
+    let in_string = wavenet_with_invalid_utf8_in_a_string();
+    assert!(std::str::from_utf8(&in_string).is_err());
+    // ...and where no JSON token can start at all.
+    let not_text: &[u8] = &[0xFF, 0xFE, 0x00, 0x7B];
+
+    for (label, bytes) in [
+        ("in a string", in_string.as_slice()),
+        ("not text", not_text),
+    ] {
+        let err = NamModel::from_slice(bytes).unwrap_err();
+        assert!(
+            matches!(err, Error::Json(_)),
+            "{label}: expected Error::Json, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn from_reader_rejects_invalid_utf8_exactly_as_from_slice_does() {
+    let bytes = wavenet_with_invalid_utf8_in_a_string();
+    assert_eq!(
+        outcome(NamModel::from_reader(bytes.as_slice())),
+        outcome(NamModel::from_slice(&bytes)),
+    );
+}
+
+/// Yields `prefix`, then fails every later `read` with `kind`.
+struct FailsAfter<'a> {
+    prefix: &'a [u8],
+    kind: std::io::ErrorKind,
+}
+
+impl std::io::Read for FailsAfter<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.prefix.is_empty() {
+            return Err(std::io::Error::new(self.kind, "link dropped"));
+        }
+        let n = self.prefix.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.prefix[..n]);
+        self.prefix = &self.prefix[n..];
+        Ok(n)
+    }
+}
+
+#[test]
+fn from_reader_reports_a_failing_reader_as_io_not_json() {
+    // A transport failure is not a malformed file, even when it strikes mid-document
+    // and even when what arrived so far is itself an unsupported architecture.
+    let unknown = MINIMAL_WAVENET.replace("\"WaveNet\"", "\"Transformer\"");
+    for (label, prefix) in [
+        ("before any byte", &b""[..]),
+        ("mid-document", &MINIMAL_WAVENET.as_bytes()[..40]),
+        ("after a whole document", MINIMAL_WAVENET.as_bytes()),
+        ("after an unknown architecture", unknown.as_bytes()),
+    ] {
+        let reader = FailsAfter {
+            prefix,
+            kind: std::io::ErrorKind::ConnectionReset,
+        };
+        match NamModel::from_reader(reader) {
+            Err(Error::Io(err)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset, "{label}");
+                assert_eq!(err.to_string(), "link dropped", "{label}");
+            }
+            other => panic!("{label}: expected Error::Io, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn from_file_reports_a_missing_file_as_io() {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("no_such_model.nam");
+    match NamModel::from_file(&path) {
+        Err(Error::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::NotFound),
+        other => panic!("expected Error::Io, got {other:?}"),
+    }
+}
+
+#[test]
+fn from_file_still_reports_a_non_utf8_file_as_io() {
+    // `from_file` has always read the file as text, so a file that is not UTF-8
+    // fails the read (`Error::Io`) before any JSON is parsed. Pinned here because
+    // the byte loaders differ: they report the same bytes as `Error::Json`.
+    let path = scratch_file(
+        "from_file_non_utf8.nam",
+        &wavenet_with_invalid_utf8_in_a_string(),
+    );
+    match NamModel::from_file(&path) {
+        Err(Error::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::InvalidData),
+        other => panic!("expected Error::Io, got {other:?}"),
+    }
+}

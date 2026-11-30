@@ -40,6 +40,10 @@ fn main() -> Result<(), nam_rs::Error> {
 }
 ```
 
+A model that is already in memory — a download, an archive entry, one embedded in
+your binary — loads without touching the filesystem: `NamModel::from_slice()` takes
+bytes, `from_json_str()` takes text, and `from_reader()` takes any `io::Read`.
+
 See [`examples/`](examples/) — `run_model.rs` checks that a file loads and produces
 sane output, `streaming.rs` is the full block-wise host loop.
 

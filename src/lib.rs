@@ -101,7 +101,8 @@
 //! - FiLM conditioning
 //! - Gating
 //! - Bottleneck and grouped convolutions
-//! - Per-array heads, including multi-tap conv heads
+//! - Per-array heads, including multi-tap conv heads and dilated ones
+//!   (`head_dilation`)
 //! - The optional post-stack head
 //! - `condition_dsp` — a nested model whose output replaces the conditioning fed to
 //!   every array, multi-channel output included

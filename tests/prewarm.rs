@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use nam_rs::{Lstm, Model, NamModel, WaveNet};
+use nam_rs::{Linear, Lstm, Model, NamModel, WaveNet};
 
 mod common;
 
@@ -42,6 +42,13 @@ fn parse(model_file: &str) -> NamModel {
     let json = std::fs::read_to_string(fixture(model_file))
         .unwrap_or_else(|e| panic!("missing fixture {model_file}: {e}"));
     NamModel::from_json_str(&json).expect("parse model")
+}
+
+/// A fixture model as raw JSON, for nesting in a file assembled by a test.
+fn load_json(model_file: &str) -> serde_json::Value {
+    let json = std::fs::read_to_string(fixture(model_file))
+        .unwrap_or_else(|e| panic!("missing fixture {model_file}: {e}"));
+    serde_json::from_str(&json).expect("fixture model must be JSON")
 }
 
 /// The default: a settled model.
@@ -96,9 +103,9 @@ fn dirty(model: &mut Model, input: &[f32], submodels: usize) {
 
 /// (model, input, number of submodels) covering every architecture: a deep WaveNet,
 /// a WaveNet with a multi-channel `condition_dsp`, a WaveNet conditioned by an LSTM,
-/// two LSTMs (one of which does not start settled), a mixed container and a
-/// real-size A2 container.
-const STATE_CASES: [(&str, &str, usize); 7] = [
+/// two LSTMs (one of which does not start settled), a mixed container, a
+/// real-size A2 container, a Linear with a bias and a WaveNet conditioned by one.
+const STATE_CASES: [(&str, &str, usize); 9] = [
     ("reference_standard.nam", "input_standard.json", 1),
     (
         "wavenet_condition_dsp.nam",
@@ -110,6 +117,8 @@ const STATE_CASES: [(&str, &str, usize); 7] = [
     ("lstm_unsettled.nam", "input_lstm.json", 1),
     ("slimmable_container.nam", "input_slim.json", 3),
     ("namcore_a2.nam", "input_namcore_a2.json", 2),
+    ("linear_short_bias.nam", "input.json", 1),
+    ("condition_dsp_linear.nam", "input.json", 1),
 ];
 
 // ---------------------------------------------------------------------------
@@ -259,6 +268,135 @@ fn from_nam_lstm_conditioned_wavenet_matches_namcore_oracle_from_sample_zero() {
         err <= TOLERANCE,
         "condition_dsp_lstm.nam: from_nam max error {err} > {TOLERANCE} (all samples)"
     );
+}
+
+/// (model, input, NAM Core oracle output) for the Linear fixtures
+/// (`make_linear_fixtures.py`). NAM Core convolves the two short responses directly
+/// and the 6000-tap one with its partitioned FFT; this crate convolves all three
+/// directly.
+const LINEAR_CASES: [(&str, &str, &str); 3] = [
+    (
+        "linear_short.nam",
+        "input.json",
+        "expected_linear_short.json",
+    ),
+    (
+        "linear_short_bias.nam",
+        "input.json",
+        "expected_linear_short_bias.json",
+    ),
+    (
+        "linear_long.nam",
+        "input_standard.json",
+        "expected_linear_long.json",
+    ),
+];
+
+/// A Linear matches NAM Core from sample 0, with a bias and without, and whichever
+/// of its two convolutions NAM Core picked for the length of the response.
+#[test]
+fn from_nam_linear_matches_namcore_oracle_from_sample_zero() {
+    for (model, input, expected) in LINEAR_CASES {
+        let mut built = build(model);
+        assert!(matches!(built, Model::Linear(_)), "{model}");
+        let got = run(&mut built, &load_samples(input));
+        let diff = common::assert_parity(model, &got, &load_samples(expected));
+        eprintln!("{model}: from_nam vs NAM Core from sample 0: {diff}");
+        assert!(
+            diff.max_err <= TOLERANCE,
+            "{model}: from_nam max error {} > {TOLERANCE} (all samples)",
+            diff.max_err
+        );
+    }
+}
+
+/// A Linear has nothing to prewarm, as in NAM Core: silence leaves its zero-filled
+/// history as it is, bias or no bias. So the default, the opt-out and the raw
+/// constructor are one and the same model, bit for bit.
+#[test]
+fn a_linear_starts_settled_however_it_is_built() {
+    for (model_file, input_file, _) in LINEAR_CASES {
+        let input = load_samples(input_file);
+        let want = run(&mut build(model_file), &input);
+        assert_eq!(build(model_file).prewarm_samples(), 0, "{model_file}");
+
+        assert_eq!(
+            run(&mut build_without_prewarm(model_file), &input),
+            want,
+            "{model_file}: from_nam_without_prewarm != from_nam"
+        );
+
+        let mut raw = Linear::new(&parse(model_file)).expect("build linear");
+        let mut got = input.clone();
+        raw.process_buffer(&mut got);
+        assert_eq!(got, want, "{model_file}: Linear::new != from_nam");
+    }
+}
+
+/// A Linear nested as a WaveNet's `condition_dsp`. NAM Core starts a WaveNet's prewarm
+/// length from its `condition_dsp`'s, which for a Linear is 0, so here the prewarm is
+/// shorter than the receptive field, and still enough: the nested Linear puts out
+/// its bias from the first sample of silence. (The exact count is pinned against
+/// NAM Core in `prewarm_samples_match_namcore`.)
+#[test]
+fn from_nam_linear_conditioned_wavenet_matches_namcore_oracle_from_sample_zero() {
+    let model = build("condition_dsp_linear.nam");
+    assert!(
+        model.prewarm_samples() < model.receptive_field(),
+        "prewarm_samples {} should be below receptive_field {}",
+        model.prewarm_samples(),
+        model.receptive_field()
+    );
+
+    let err = default_err(
+        "condition_dsp_linear.nam",
+        "input.json",
+        "expected_condition_dsp_linear.json",
+    );
+    eprintln!("condition_dsp_linear.nam: from_nam max err from sample 0 = {err:.3e}");
+    assert!(
+        err <= TOLERANCE,
+        "condition_dsp_linear.nam: from_nam max error {err} > {TOLERANCE} (all samples)"
+    );
+}
+
+/// Linear submodels in a container: each selection reproduces the NAM Core oracle
+/// output of that submodel run on its own, as a container's output is its active
+/// submodel's.
+#[test]
+fn a_container_of_linear_submodels_matches_each_submodels_oracle() {
+    let submodels = [&LINEAR_CASES[0], &LINEAR_CASES[1]];
+    let container = serde_json::json!({
+        "version": "0.7.0",
+        "architecture": "SlimmableContainer",
+        "sample_rate": 48000,
+        "config": { "submodels": [
+            { "max_value": 0.5, "model": load_json(submodels[0].0) },
+            { "max_value": 1.0, "model": load_json(submodels[1].0) },
+        ]},
+        "weights": [],
+    });
+    let nam = NamModel::from_json_str(&container.to_string()).expect("parse container");
+
+    for (i, (model_file, input_file, expected_file)) in submodels.into_iter().enumerate() {
+        let input = load_samples(input_file);
+        let want = load_samples(expected_file);
+        let mut model = Model::from_nam(&nam).expect("build container");
+        select(&mut model, i);
+        let got = run(&mut model, &input);
+        common::assert_parity(
+            &format!("container submodel {i} ({model_file})"),
+            &got,
+            &want,
+        );
+
+        // And after other audio and a switch away and back with a reset.
+        dirty(&mut model, &input, 2);
+        let slim = model.as_slimmable_mut().expect("is slimmable");
+        slim.select(1 - i);
+        slim.select_and_reset(i);
+        assert_eq!(run(&mut model, &input), got, "submodel {i} after a reset");
+    }
 }
 
 /// torch's training forward pre-pads its input with zeros, which is the same thing as

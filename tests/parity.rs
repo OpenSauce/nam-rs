@@ -301,6 +301,9 @@ fn multi_channel_condition_dsp_matches_namcore_oracle() {
 /// TOLERANCE. CI-safe (committed fixtures; skips cleanly if any are absent).
 #[test]
 fn a2_synthetic_fixtures_match_namcore_oracle() {
+    // Every fixture runs before anything is asserted, so one failure does not hide
+    // the others.
+    let mut failures = Vec::new();
     for name in [
         "grouped",
         "film",
@@ -308,6 +311,9 @@ fn a2_synthetic_fixtures_match_namcore_oracle() {
         "blended",
         "head1x1",
         "bottleneck",
+        // `layer1x1_post_film` outside BLENDED: applied since NAMCore v0.6.0 (#65).
+        "layer1x1_film_none",
+        "layer1x1_film_gated",
     ] {
         let model_file = format!("a2_{name}.nam");
         let in_file = format!("input_a2_{name}.json");
@@ -330,11 +336,15 @@ fn a2_synthetic_fixtures_match_namcore_oracle() {
             .zip(&expected[rf..])
             .map(|(g, w)| (g - w).abs())
             .fold(0.0_f32, f32::max);
-        assert!(
-            max_err <= TOLERANCE,
-            "a2_{name}: max steady-state err {max_err} > {TOLERANCE}"
-        );
+        eprintln!("a2_{name}: max steady-state err {max_err:.3e}");
+        if max_err > TOLERANCE {
+            failures.push(format!("a2_{name}: {max_err:e}"));
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "max steady-state err > {TOLERANCE}: {failures:?}"
+    );
 }
 
 /// End-to-end parity for the real A2 captures (gitignored). For each file, compare

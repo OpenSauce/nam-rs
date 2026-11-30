@@ -33,11 +33,13 @@ These files pin nam-rs to the reference NAM WaveNet forward pass.
 | `a2_grouped.nam`                | Self-generated synthetic A2 WaveNet, oracled by NAMCore v0.5.3: grouped input conv (`groups_input=2`) + grouped `layer1x1` (`groups=2`), channels=4. |
 | `a2_film.nam`                   | Self-generated synthetic A2, oracled by NAMCore v0.5.3: `conv_post_film` (shift) + `activation_pre_film` (scale) active, channels=2. |
 | `a2_gated.nam`                  | Self-generated synthetic A2, oracled by NAMCore v0.5.3: `gating_mode=["gated"]`, Sigmoid secondary, channels=4. |
-| `a2_blended.nam`                | Self-generated synthetic A2, oracled by NAMCore v0.5.3: `gating_mode=["blended"]`, Tanh secondary, `layer1x1_post_film` active (the BLENDED-only quirk). |
+| `a2_blended.nam`                | Self-generated synthetic A2, oracled by NAMCore v0.5.3: `gating_mode=["blended"]`, Tanh secondary, `layer1x1_post_film` active. |
 | `a2_head1x1.nam`                | Self-generated synthetic A2, oracled by NAMCore v0.5.3: `head1x1` active (`out_channels=3`), channels=2, bottleneck=2. |
 | `a2_bottleneck.nam`             | Self-generated synthetic A2, oracled by NAMCore v0.5.3: `bottleneck=2 < channels=4`, `layer1x1` maps 2→4. |
+| `a2_layer1x1_film_none.nam`     | Self-generated synthetic A2, oracled by NAMCore v0.6.0: `layer1x1_post_film` (scale) active under `gating_mode=["none"]`, channels=4. Needs a v0.6.0+ oracle: earlier NAMCore dropped this FiLM outside BLENDED. |
+| `a2_layer1x1_film_gated.nam`    | Self-generated synthetic A2, oracled by NAMCore v0.6.0: `layer1x1_post_film` (shift) active under `gating_mode=["gated"]`, Sigmoid secondary, channels=4. Needs a v0.6.0+ oracle, as above. |
 | `input_a2_*.json`               | Deterministic input (4096 samples) for each `a2_*.nam`. |
-| `expected_a2_*.json`            | NAMCore oracle output for each `a2_*.nam` (steady-state parity ≤1e-5). Generated on v0.5.3; v0.6.0 reproduces them bit for bit. |
+| `expected_a2_*.json`            | NAMCore oracle output for each `a2_*.nam` (steady-state parity ≤1e-5). Generated on v0.5.3 and reproduced bit for bit by v0.6.0, except the two `a2_layer1x1_film_*` cases, which are v0.6.0 output. |
 
 ## LSTM fixtures
 
@@ -101,7 +103,10 @@ python3 tests/fixtures/make_namcore_a2_fixture.py
 The synthetic `a2_*.nam` + `input_a2_*.json` + `expected_a2_*.json` parity fixtures are
 self-generated, oracled by the NAMCore binary (v0.5.3 when they were generated; the
 v0.6.0 oracle reproduces every one of them bit for bit, as it does `expected_conv_head`,
-`expected_post_stack_head`, `expected_condition_dsp` and `expected_condition_dsp_multi`):
+`expected_post_stack_head`, `expected_condition_dsp` and `expected_condition_dsp_multi`).
+The two `a2_layer1x1_film_*` cases are the exception: they exercise `layer1x1_post_film`
+outside BLENDED gating, which NAMCore only applies from v0.6.0, so they must be generated
+with a v0.6.0 or later oracle:
 
 ```bash
 bash tests/oracle/build.sh          # build the oracle binary once

@@ -18,8 +18,8 @@ prose, "model" means this and the thing on disk is a "`.nam` file".
 _Avoid_: Runtime, inference object
 
 **Architecture**:
-Which network the file declares — WaveNet, LSTM, Linear, or SlimmableContainer. Chosen by
-the trainer, read from the file, never selected by the caller.
+Which network the file declares — WaveNet, LSTM, Linear, SlimmableContainer, or
+Sequential. Chosen by the trainer, read from the file, never selected by the caller.
 
 **A1, A2**:
 NAM's first and second generation of trained network. A1 is the original WaveNet; an A2
@@ -30,6 +30,12 @@ generation label, not an Architecture.
 One complete, standalone model inside a SlimmableContainer. A container's submodels may
 mix architectures. A submodel is a whole model, not a layer or a slice of one.
 _Avoid_: Variant, sub-network, branch
+
+**Child**:
+One complete, standalone model in a Sequential, which runs its children in series: each
+takes the output of the one before it. A whole model, like a Submodel, but every child
+runs, where a container runs one submodel at a time.
+_Avoid_: Submodel (for a Sequential's), stage, link
 
 **Slim size**:
 The width dial on a SlimmableContainer — which submodel is active, as a CPU/quality
@@ -84,7 +90,8 @@ the measurements use stay local and uncommitted.
 
 **Receptive field**:
 How many past samples the output depends on. A WaveNet's follows from its dilations and
-kernel sizes; an LSTM's is `0`; a Linear's is the length of its impulse response.
+kernel sizes; an LSTM's is `0`; a Linear's is the length of its impulse response; a
+Sequential's is that of its children as one filter, their reaches added up.
 
 **Warmup**:
 The startup transient while a model's state fills from nothing. A property of the model's
@@ -94,13 +101,18 @@ history, not of the audio.
 At rest: the state a model reaches once silence has run through it for long enough that
 more silence changes nothing. Not the same as zero-filled, because biases keep a silent
 network's state away from zero. A Linear is the exception: its only state is its input
-history, which silence leaves at zero.
+history, which silence leaves at zero. In a Sequential a child rests against the output
+of the child before it, which is not silence, so a chain is settled as a whole and a
+Linear in one need not rest at zero.
 
 **Prewarm**:
 Running silence through a model before real audio so that it starts Settled and the first
 block is clean. Distinct from Warmup, which is the transient that prewarming removes. Done
 at load and restored by a reset, as in NAM Core. Its length is the Receptive field for a
-WaveNet, half a second for an LSTM, and zero for a Linear.
+WaveNet, half a second for an LSTM, and zero for a Linear. NAM Core's length for a
+Sequential is the sum of its children's, which is what `prewarm_samples()` reports; this
+crate runs the chain for its Receptive field on top of that, which is what it takes for
+every child to be Settled.
 
 **Conditioning**:
 The side-chain signal fed to a WaveNet's layer arrays alongside the audio. Usually the input

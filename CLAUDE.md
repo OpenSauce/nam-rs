@@ -61,6 +61,8 @@ License texts are in `NOTICE`. Keep attribution intact.
 - `sample_rate` is optional and defaults to 48 kHz.
 - An LSTM streams from the initial hidden and cell state exported in the file, not from
   zeros.
+- A Sequential's own `weights` are empty: each child in `config.models` is a whole file
+  with its own. It is settled as a chain, never child by child.
 
 ## Dev workflow
 

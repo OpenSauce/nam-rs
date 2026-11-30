@@ -127,6 +127,17 @@ impl Activation {
 /// below 1e-8). `ln 2` is split into a short high part and a low part (Cody
 /// and Waite's reduction), so `n * LN2_HI` is exact and `r` keeps its
 /// precision.
+///
+/// Every step has to be rounded to `f32` as it is made. Adding `ROUND` rounds
+/// `y * LOG2_E` to an integer only because the sum is rounded to 24 bits, and
+/// `s` is read from the bits of that sum, so `n` has to come from the same
+/// rounded value. SSE, AVX and NEON arithmetic rounds every step. The x87
+/// stack carries intermediates at extended precision, so there `n` can keep
+/// its fraction while `s` is built from the rounded sum, and the two disagree:
+/// on `i586-unknown-linux-gnu` the [`tanh`] below came out up to 0.17 off. So
+/// on 32-bit x86 without SSE2 this function is not compiled, and `tanh` and
+/// [`sigmoid`] go through `std` instead.
+#[cfg(not(all(target_arch = "x86", not(target_feature = "sse2"))))]
 #[inline(always)]
 fn exp_parts(y: f32) -> (f32, f32) {
     const LOG2_E: f32 = std::f32::consts::LOG2_E;
@@ -156,6 +167,9 @@ fn exp_parts(y: f32) -> (f32, f32) {
 /// keeps small `x` accurate. About 1e-7 from the exact value, as libm's
 /// `tanhf`. The input is clamped at `|x| = 9`, where `tanh` is within 6e-8
 /// of 1. NaN stays NaN.
+///
+/// On 32-bit x86 without SSE2 this is `std`'s `tanh` instead: see [`exp_parts`].
+#[cfg(not(all(target_arch = "x86", not(target_feature = "sse2"))))]
 #[inline(always)]
 pub(crate) fn tanh(x: f32) -> f32 {
     let a = x.abs();
@@ -167,10 +181,32 @@ pub(crate) fn tanh(x: f32) -> f32 {
 
 /// The logistic sigmoid `1 / (1 + e^-x)`, through [`exp_parts`] so it
 /// vectorizes too.
+///
+/// On 32-bit x86 without SSE2 this is built on `std`'s `exp` instead: see
+/// [`exp_parts`].
+#[cfg(not(all(target_arch = "x86", not(target_feature = "sse2"))))]
 #[inline(always)]
 pub(crate) fn sigmoid(x: f32) -> f32 {
     let (s, p) = exp_parts(-x);
     1.0 / (1.0 + (s + s * p))
+}
+
+/// `tanh` where the arithmetic is x87, which the fast one cannot be built on
+/// (see `exp_parts`, compiled on every other target). `std`'s is as close to
+/// exact as the fast one, allocates nothing and makes no system call. All it
+/// gives up is vectorizing, and x87 has no vector registers to use.
+#[cfg(all(target_arch = "x86", not(target_feature = "sse2")))]
+#[inline(always)]
+pub(crate) fn tanh(x: f32) -> f32 {
+    x.tanh()
+}
+
+/// The logistic sigmoid `1 / (1 + e^-x)` where the arithmetic is x87, on `std`'s
+/// `exp` for the same reason as [`tanh`].
+#[cfg(all(target_arch = "x86", not(target_feature = "sse2")))]
+#[inline(always)]
+pub(crate) fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
 }
 
 /// How far the fast [`tanh`] and [`sigmoid`] may be from the exact functions, at

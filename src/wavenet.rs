@@ -40,6 +40,10 @@ use gating::Gating;
 use head::PostStackHead;
 use layer::{Layer, LayerDims, LayerWeights};
 
+/// Silence is pushed through [`WaveNet::prewarm`] in chunks of this many samples, from
+/// a buffer on the stack, so prewarming allocates nothing.
+const PREWARM_CHUNK: usize = 512;
+
 /// A ready-to-run WaveNet, with all scratch buffers pre-allocated.
 #[derive(Debug)]
 pub struct WaveNet {
@@ -71,6 +75,9 @@ pub struct WaveNet {
     /// Samples of input history the deepest dilated tap reaches back over; equals
     /// the model's warmup length / processing latency in samples.
     receptive_field: usize,
+    /// Samples of silence [`WaveNet::prewarm`] pushes. Equal to `receptive_field`
+    /// unless a nested `condition_dsp` needs longer than its receptive field.
+    prewarm_samples: usize,
     /// Head-accumulator width of the first array (its incoming head is silence this
     /// wide).
     head_in0: usize,
@@ -248,6 +255,9 @@ impl WaveNet {
         // condition_dsp's prewarm seeds the RF accumulator (else 1). Compute before
         // moving `condition_dsp` into the struct.
         let rf_base = condition_dsp.as_ref().map_or(1, |m| m.receptive_field());
+        // The prewarm length is the same sum seeded with the condition_dsp's PREWARM
+        // length, which is longer than its receptive field when it is recurrent.
+        let prewarm_base = condition_dsp.as_ref().map_or(1, |m| m.prewarm_samples());
 
         Ok(Self {
             arrays,
@@ -258,6 +268,7 @@ impl WaveNet {
             cond_dsp_out: vec![0.0; cond_out_ch * MAX_BLOCK],
             head_scale,
             receptive_field: receptive_field(cfg, rf_base),
+            prewarm_samples: receptive_field(cfg, prewarm_base),
             head_in0,
             head_a: vec![0.0; head_w],
             head_b: vec![0.0; head_w],
@@ -284,6 +295,32 @@ impl WaveNet {
     /// rather than a training-time forward pass that pre-pads the whole input.
     pub fn receptive_field(&self) -> usize {
         self.receptive_field
+    }
+
+    /// How many samples of silence [`WaveNet::prewarm`] pushes.
+    ///
+    /// This is NAM Core's prewarm length for a WaveNet: the sum of the layer-array
+    /// and post-stack-head receptive fields, seeded with `1`, or with the nested
+    /// `condition_dsp`'s own prewarm length when the model has one. It equals
+    /// [`WaveNet::receptive_field`] unless a `condition_dsp` needs longer than its
+    /// receptive field to settle (an LSTM does).
+    pub fn prewarm_samples(&self) -> usize {
+        self.prewarm_samples
+    }
+
+    /// Settle the model against silence by pushing [`WaveNet::prewarm_samples`]
+    /// zeros through it, the nested `condition_dsp` included. See
+    /// [`Model::prewarm`](crate::Model::prewarm).
+    pub fn prewarm(&mut self) {
+        let mut silence = [0.0_f32; PREWARM_CHUNK];
+        let mut left = self.prewarm_samples;
+        while left > 0 {
+            let n = left.min(PREWARM_CHUNK);
+            // `process_buffer` runs in place, so the chunk has to be zeroed again.
+            silence[..n].fill(0.0);
+            self.process_buffer(&mut silence[..n]);
+            left -= n;
+        }
     }
 
     #[cfg(test)]

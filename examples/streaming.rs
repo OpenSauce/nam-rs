@@ -37,20 +37,29 @@ fn main() -> Result<(), nam_rs::Error> {
         );
     }
     // Latency in samples, straight off the `Model` — no need to match the
-    // architecture. WaveNet reports its receptive-field warmup; LSTM reports 0.
+    // architecture. WaveNet reports its receptive field; LSTM reports 0.
     let rf = amp.receptive_field();
     let summary = if rf > 0 {
         format!(
-            "receptive field {rf} samples (~{:.1} ms at {sr} Hz) — the startup \
-             transient before output settles",
+            "receptive field {rf} samples (~{:.1} ms at {sr} Hz)",
             rf as f64 / sr * 1000.0,
         )
     } else {
-        "recurrent — no warmup transient".to_owned()
+        "recurrent — no receptive field".to_owned()
     };
     println!("loaded {path}: {summary}");
 
-    // A test signal long enough to clear the warmup transient.
+    // Going live: settle the model against silence so the first real block is not a
+    // startup transient. Still off the audio thread — this runs the forward pass over
+    // `prewarm_samples()` samples (the receptive field for a WaveNet, half a second
+    // for an LSTM).
+    println!(
+        "prewarming over {} samples of silence",
+        amp.prewarm_samples()
+    );
+    amp.prewarm();
+
+    // A test signal of a few blocks.
     let signal: Vec<f32> = (0..8 * BLOCK)
         .map(|i| 0.5 * (i as f32 * 0.05).sin())
         .collect();
@@ -63,9 +72,10 @@ fn main() -> Result<(), nam_rs::Error> {
         amp.process_buffer(block);
     }
 
-    // Streaming must equal one big call — `reset()` returns to silence first so the
-    // two runs start from the same state.
+    // Streaming must equal one big call — `reset()` then `prewarm()` returns the model
+    // to the same settled state the first run started from.
     amp.reset();
+    amp.prewarm();
     let mut oneshot = signal.clone();
     amp.process_buffer(&mut oneshot);
 

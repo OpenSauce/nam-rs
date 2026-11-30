@@ -175,3 +175,31 @@ fn slimmable_process_and_select_do_not_allocate() {
         m.reset();
     });
 }
+
+#[test]
+fn prewarm_does_not_allocate() {
+    // `prewarm` is a setup call rather than an audio-thread one, but it is still
+    // allocation-free on every architecture: the silence it pushes lives on the stack.
+    // Covers a WaveNet with a nested condition_dsp, an LSTM, and a container (which
+    // prewarms all of its submodels, an LSTM and two WaveNets).
+    for name in [
+        "wavenet_condition_dsp.nam",
+        "reference_lstm.nam",
+        "slimmable_container.nam",
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let json = std::fs::read_to_string(path).expect("fixture");
+        let model = NamModel::from_json_str(&json).expect("parse model");
+        let mut m = Model::from_nam(&model).expect("build model");
+
+        // No warm-up outside the guard: the first call on a fresh model is the one a
+        // host makes.
+        assert_no_alloc(|| {
+            m.prewarm();
+            m.reset();
+            m.prewarm();
+        });
+    }
+}

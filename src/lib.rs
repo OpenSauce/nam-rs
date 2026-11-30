@@ -19,9 +19,9 @@
 //! let mut model = Model::from_nam(&file)?;
 //! let mut block = vec![0.0_f32; 512];
 //!
-//! // Settle the state against silence so the first real block is clean.
-//! let mut warmup = vec![0.0_f32; model.receptive_field()];
-//! model.process_buffer(&mut warmup);
+//! // Still off the audio thread: settle the state against silence, so the first
+//! // real block is clean. Do this again after every `reset()`.
+//! model.prewarm();
 //!
 //! // On the audio thread, once per block: in place, no allocation. State carries
 //! // across calls, so block-wise output matches one whole-buffer call.
@@ -34,7 +34,8 @@
 //! 1. **Parity.** Once past the model's warmup, the forward pass produces output
 //!    within `1e-5` per sample of the canonical Python and C++ implementations, for
 //!    the same `.nam` file and input. Enforced by `tests/parity.rs` against
-//!    reference-generated fixtures.
+//!    reference-generated fixtures. After [`Model::prewarm`] there is no warmup to
+//!    get past, and the match holds from the first sample (`tests/prewarm.rs`).
 //! 2. **Real-time safety.** [`Model::process_buffer`] performs no heap allocation, no
 //!    locking and no system calls, on every architecture. All scratch buffers are
 //!    allocated in [`Model::from_nam`]. Enforced by `tests/rt_safety.rs`.
@@ -51,8 +52,10 @@
 //!
 //! A `SlimmableContainer` carries a width dial as a CPU/quality trade-off. Each
 //! submodel keeps its own state, so switching mid-stream leaves the newly-selected
-//! submodel to warm up from wherever it last left off. Switching allocates nothing and
-//! takes no locks, so it is safe to call from the audio thread.
+//! submodel to carry on from wherever it last left off. [`Model::prewarm`] settles
+//! every submodel, so the first switch to each one lands on a settled model.
+//! Switching allocates nothing and takes no locks, so it is safe to call from the
+//! audio thread.
 //!
 //! ```no_run
 //! # use nam_rs::{Model, NamModel};
@@ -103,18 +106,28 @@
 //! ## Warmup and state
 //!
 //! A WaveNet's first [`Model::receptive_field`] samples are a startup transient, while
-//! the dilated stack fills against zero history. This crate does not settle that for
-//! you at load time — NAM Core does, inside its factory — so feed the model that many
-//! silent samples first if you need the first real block to be clean, as the
-//! [Quickstart](#quickstart) does.
+//! the dilated stack fills against zero history. Biases mean that silence does not
+//! leave the network's state at zero, so the transient is audible.
 //!
-//! LSTM models begin from the initial hidden and cell state stored in the file, which
-//! the trainer exports already settled against silence. They have no transient, and
-//! [`Model::receptive_field`] is `0` for them.
+//! **Going live:** call [`Model::prewarm`] once the model is built, before it
+//! processes real audio, as the [Quickstart](#quickstart) does. It pushes
+//! [`Model::prewarm_samples`] samples of silence through the model and discards the
+//! output, after which the model matches NAM Core from its first sample. NAM Core does
+//! this for you inside `Reset()`; this crate leaves it as an explicit call, so
+//! [`Model::from_nam`] and [`Model::reset`] both leave the model at its zero-filled
+//! starting state. Prewarming allocates nothing, but it runs the forward pass over the
+//! whole prewarm length, so do it off the audio thread.
 //!
-//! [`Model::reset`] clears a model's state back to that starting point. For a
-//! `SlimmableContainer` it resets every submodel's state but leaves the active
-//! selection where it is.
+//! The prewarm length is the receptive field for a WaveNet and half a second of audio
+//! for an LSTM. Do not use [`Model::receptive_field`] as the amount of silence to
+//! push: it is `0` for an LSTM, whose recurrent state still has to settle. LSTM files
+//! written by the trainer start from an initial hidden and cell state that is already
+//! settled, so prewarming changes little for them, but a file is free to carry any
+//! initial state.
+//!
+//! [`Model::reset`] clears a model's state back to its starting point, so follow it
+//! with [`Model::prewarm`]. For a `SlimmableContainer` both act on every submodel and
+//! leave the active selection where it is.
 //!
 //! ## Sample rate
 //!

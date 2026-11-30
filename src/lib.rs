@@ -169,8 +169,22 @@
 //!
 //! ## Loading without a file
 //!
-//! [`NamModel::from_json_str`] parses a model you already hold in memory — one just
-//! downloaded, or embedded in your binary — with no filesystem access:
+//! [`NamModel::from_file`] is one of four loaders. Two parse a model you already hold
+//! in memory — one just downloaded, an archive entry, or one embedded in your
+//! binary — with no filesystem access:
+//!
+//! - [`NamModel::from_slice`] takes raw bytes (`&[u8]`), with no detour through a
+//!   `String`.
+//! - [`NamModel::from_json_str`] takes text (`&str`).
+//!
+//! The fourth, [`NamModel::from_reader`], reads a model from any [`std::io::Read`]:
+//! a socket, a pipe, an open file. It is a convenience that buffers the whole input
+//! first; prefer `from_slice` when you can read the bytes yourself.
+//!
+//! All four share one parser, so they accept the same documents and report a bad one
+//! the same way. The one difference is input that is not UTF-8: `from_file` reads
+//! text, so it fails with [`Error::Io`], where the byte loaders report
+//! [`Error::Json`].
 //!
 //! ```
 //! use nam_rs::{NamModel, Model};

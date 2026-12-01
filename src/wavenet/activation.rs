@@ -279,6 +279,11 @@ fn softsign(x: f32) -> f32 {
 }
 
 /// `SiLU`, also called swish: `x * sigmoid(x)`, through the [`sigmoid`] above.
+///
+/// That sigmoid stops shrinking at `e^-80`, about `1.8e-35`, where NAM Core's
+/// reaches 0 once `x` is below about -89. So for a large negative `x` this gives
+/// `x * 1.8e-35` where NAM Core gives 0. The two are under `2e-15` apart up to
+/// `|x| = 1e20`, which no working model produces.
 #[inline(always)]
 fn silu(x: f32) -> f32 {
     x * sigmoid(x)
@@ -296,16 +301,18 @@ fn hard_swish(x: f32) -> f32 {
 /// x (A + A|x| + (B + C|x|) x^2) / (D + (D + x^2) |x + E x |x||)
 /// ```
 ///
-/// in NAM Core's order of operations. It is up to about `4.4e-4` from `tanh`, far
-/// outside the parity bounds, so a file that names `Fasttanh` has to get this
-/// curve and not the [`tanh`] above. (That one is this crate's own and stays
-/// within `APPROX_ERROR_BOUND` of the exact function. It has nothing to do with
-/// NAM Core's `enable_fast_tanh` switch either, which swaps this curve in for
-/// `Tanh` and which this crate does not have.)
+/// in NAM Core's order of operations. It is up to `4.4e-4` from `tanh` on
+/// `[-8, 8]` and further beyond, since it tends to `C / E`, about 1.008, and not
+/// to 1. That is far outside the parity bounds, so a file that names `Fasttanh`
+/// has to get this curve and not the [`tanh`] above. (That one is this crate's own
+/// and stays within `APPROX_ERROR_BOUND` of the exact function. It has nothing to
+/// do with NAM Core's `enable_fast_tanh` switch either, which swaps this curve in
+/// for `Tanh` and which this crate does not have.)
 ///
-/// Past about `|x| = 1.8e19` the `x^2` terms overflow and the quotient is
-/// `inf / inf`, so the result is NaN where `tanh` gives 1. NAM Core does the same,
-/// and the NaN is kept: an input that large is already a broken model.
+/// Past about `|x| = 4.5e9` the numerator and the denominator overflow: the result
+/// is infinite, and from about `4.6e9` it is NaN (`inf / inf`), where `tanh`
+/// gives 1. NAM Core does the same, and the NaN is kept: an input that large is
+/// already a broken model.
 #[inline(always)]
 fn fasttanh(x: f32) -> f32 {
     let ax = x.abs();
@@ -570,9 +577,10 @@ mod tests {
         assert_eq!(xs.last(), Some(&8.0));
     }
 
-    /// NaN stays NaN through every new activation, as it does in NAM Core, where
-    /// each is the same comparisons and arithmetic. Fasttanh also turns an input
-    /// too large to square into NaN: see [`fasttanh`].
+    /// NaN stays NaN through every new activation, as it does in NAM Core.
+    /// Fasttanh also turns an input large enough to overflow its numerator and
+    /// denominator into NaN, and Softsign an infinite one: see [`fasttanh`] and
+    /// [`softsign`].
     #[test]
     fn new_activations_keep_nan() {
         for (act, _) in ORACLED {

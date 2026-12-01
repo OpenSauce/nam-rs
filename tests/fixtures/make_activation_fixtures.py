@@ -56,6 +56,8 @@ N = 4096
 # 0.15, so the pre-activations leave the stretch around zero where Hardtanh is the
 # identity, and small enough that the output still peaks near 1. BLENDED mixes with
 # an unbounded factor when the secondary is SiLU or Hardswish, so it takes less.
+# The order of the activations over the layers matters to the same end: the first
+# layer sees the input alone, which is too small to clip a Hardtanh there.
 GAIN_GATED = 0.45
 GAIN_BLENDED = 0.3
 
@@ -130,14 +132,14 @@ def a2_model(layer, gain):
     }
 
 
-def with_identity_for(model, activation):
-    """`model` with every `activation` replaced by the identity, which NAM Core has
-    as a LeakyReLU of slope 1."""
+def with_identity_for(model, activation, key):
+    """`model` with `activation` replaced by the identity, which NAM Core has as a
+    LeakyReLU of slope 1, in one position: `key` is `activation` (the primary) or
+    `secondary_activation` (the gate)."""
     identity = {"type": "LeakyReLU", "negative_slope": 1.0}
     swapped = json.loads(json.dumps(model))
     for layer in swapped["config"]["layers"]:
-        for key in ("activation", "secondary_activation"):
-            layer[key] = [identity if a == {"type": activation} else a for a in layer[key]]
+        layer[key] = [identity if a == {"type": activation} else a for a in layer[key]]
     return swapped
 
 
@@ -166,14 +168,19 @@ def make_a2_case(name, gating, gain, primary, secondary):
     write_json(f"expected_a2_{name}.json", expected)
 
     # Hardtanh is the identity on [-1, 1], so a model that never drives it past that
-    # would pass with the activation left out. Check on NAM Core that it is driven.
-    unclipped = oracle_model(with_identity_for(model, "Hardtanh"), signal)
-    clip_effect = max(abs(a - b) for a, b in zip(expected, unclipped))
-    assert clip_effect > 1e-3, f"{name}: Hardtanh never clips ({clip_effect:.1e})"
+    # would pass with the activation left out. Check on NAM Core that it is driven,
+    # as the primary activation and as the gate separately.
+    clip_effects = []
+    for key in ("activation", "secondary_activation"):
+        unclipped = oracle_model(with_identity_for(model, "Hardtanh", key), signal)
+        effect = max(abs(a - b) for a, b in zip(expected, unclipped))
+        assert effect > 1e-3, f"{name}: Hardtanh as {key} never clips ({effect:.1e})"
+        clip_effects.append(effect)
     peak = max(abs(y) for y in expected)
     print(
         f"a2_{name}.nam: {len(model['weights'])} weights; oracled {N} samples, "
-        f"peak {peak:.3f}, Hardtanh clipping moves the output by up to {clip_effect:.1e}"
+        f"peak {peak:.3f}; Hardtanh clipping moves the output by up to "
+        f"{clip_effects[0]:.2e} as the primary and {clip_effects[1]:.2e} as the gate"
     )
 
 
@@ -197,8 +204,8 @@ def main():
     make_pointwise()
     make_a2_case(
         "activations_gated", "gated", GAIN_GATED,
-        primary=["Hardtanh", "Softsign", "SiLU", "Hardswish", "Fasttanh"],
-        secondary=["SiLU", "Hardswish", "Fasttanh", "Hardtanh", "Softsign"],
+        primary=["SiLU", "Hardtanh", "Hardswish", "Fasttanh", "Softsign"],
+        secondary=["Hardswish", "Fasttanh", "Hardtanh", "Softsign", "SiLU"],
     )
     make_a2_case(
         "activations_blended", "blended", GAIN_BLENDED,

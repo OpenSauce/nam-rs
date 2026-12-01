@@ -88,13 +88,15 @@ fn assert_both_paths(model: &str, input: &str, expected: &str) -> f32 {
 /// `activation_<name>.nam` is wired to output the activation of its input and
 /// nothing else, and the input is a sweep of `[-8, 8]`, so the expected output is NAM
 /// Core's curve for that activation. This is what ties each name in a file to the
-/// right function: a model given the wrong one, or one with a wrong coefficient, is
-/// off here by far more than the bounds.
+/// right function: a model given another of the activations is off here by far more
+/// than the bounds.
 ///
 /// The parity bounds are loose for a single function evaluation, so the worst
 /// sample is also held to `5e-6`. SiLU sets that figure: it goes through this
 /// crate's sigmoid, which is within `3e-7` of exact, times an `x` of up to 8. The
-/// other four come out equal to NAM Core's values.
+/// other four come out equal to NAM Core's values, and the unit tests in
+/// `src/wavenet/activation.rs` hold them to that, which is what catches an error
+/// in the last digits of a coefficient.
 #[test]
 fn each_activation_reproduces_namcore_curve() {
     for (name, stem) in ACTIVATIONS {
@@ -154,9 +156,9 @@ fn post_stack_head_with_hardswish_matches_namcore() {
     );
 }
 
-/// NAM Core has two more activations, each with parameters of its own:
-/// LeakyHardtanh and PReLU. Neither is implemented, and a file naming one is refused
-/// by name. LeakyHardtanh in particular must not load as Hardtanh.
+/// NAM Core has two more activations: LeakyHardtanh, which it also reads spelled
+/// `LeakyHardTanh`, and PReLU. Neither is implemented, and a file naming one is
+/// refused by name. LeakyHardtanh in particular must not load as Hardtanh.
 #[test]
 fn leaky_hardtanh_and_prelu_are_still_refused() {
     for (name, spec) in [
@@ -168,6 +170,10 @@ fn leaky_hardtanh_and_prelu_are_still_refused() {
             }),
         ),
         ("LeakyHardtanh", serde_json::json!("LeakyHardtanh")),
+        (
+            "LeakyHardTanh",
+            serde_json::json!({"type": "LeakyHardTanh"}),
+        ),
         (
             "PReLU",
             serde_json::json!({"type": "PReLU", "negative_slopes": [0.04]}),

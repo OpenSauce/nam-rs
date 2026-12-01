@@ -103,10 +103,13 @@ and not `tanh`. These files are in the A1 layout, where `activation` is a bare s
 its own primary and secondary activation, in the dict form (`{"type": "SiLU"}`), so each
 of the five is run as a gate too. Their weights are larger than the other synthetic A2
 fixtures' (0.45 and 0.3, against 0.15) so that the pre-activations leave the stretch
-where Hardtanh is the identity. The generator checks that on NAM Core as well: replacing
-Hardtanh with the identity (a LeakyReLU of slope 1) has to move the oracle's output. It
-moves it by up to 4.9 on the GATED file and 2.1 on the BLENDED one. Both outputs peak
-above 1 (1.23 and 1.72), so they are held to the parity bounds and not to a plain `1e-5`.
+where Hardtanh is the identity, and Hardtanh is kept off the first layer, whose input is
+too small to clip it. The generator checks that on NAM Core as well, for the primary and
+for the gate separately: replacing Hardtanh in that one position with the identity (a
+LeakyReLU of slope 1) has to move the oracle's output. On the GATED file it moves it by
+up to 0.30 as the primary and 3.5 as the gate, and on the BLENDED one by 2.1 and 0.18.
+The outputs peak at 0.78 and 1.72. Both files are held to the parity bounds; the BLENDED
+one peaks above 1, where a plain `1e-5` per sample is not the right bound.
 
 `tests/activations.rs` compares all eight models from the first sample, through
 `process_buffer` and through `process_sample`. The unit tests in

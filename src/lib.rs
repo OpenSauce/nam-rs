@@ -151,8 +151,8 @@
 //! - Multi-channel input (`in_channels != 1`)
 //! - A post-stack head with `out_channels != 1`
 //! - Mixed gating modes within one layer array
-//! - The two activations with parameters of their own, LeakyHardtanh and PReLU, and
-//!   any name outside NAM Core's eleven
+//! - NAM Core's other two activations, LeakyHardtanh and PReLU, and any name
+//!   outside its eleven
 //!
 //! Structurally inconsistent files are rejected at load too, rather than surfacing
 //! later: a conditioning width that disagrees with the `condition_dsp` output (or,

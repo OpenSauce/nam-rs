@@ -1,6 +1,6 @@
 [package]
 name = "nam-rs"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.77"
 license = "MIT"
@@ -12,7 +12,8 @@ categories = ["multimedia::audio"]
 # Keep the published crate lean: tests/ carries multi-MB parity fixtures and the
 # vendored NeuralAmpModelerCore oracle (~29 MB), which downstream users never build.
 # The NAM Core benchmark's example includes tests/common, so it cannot ship either.
-exclude = ["tests/", ".github/", ".gitmodules", "examples/bench_compare.rs"]
+# CLAUDE.md is guidance for agents working in the repository, not for users of the crate.
+exclude = ["tests/", ".github/", ".gitmodules", "examples/bench_compare.rs", "CLAUDE.md"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

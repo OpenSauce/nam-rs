@@ -138,6 +138,12 @@
 //! - The optional post-stack head
 //! - `condition_dsp` — a nested model whose output replaces the conditioning fed to
 //!   every array, multi-channel output included
+//! - Nine of NAM Core's eleven activations: Tanh, ReLU, Sigmoid, LeakyReLU, Hardtanh,
+//!   Softsign, SiLU, Hardswish and Fasttanh, each as a layer's activation, as a
+//!   gate's, and in the post-stack head. Fasttanh is NAM Core's rational
+//!   approximation of `tanh` as an activation a file names. It is not NAM Core's
+//!   `enable_fast_tanh` switch, which runs that curve in place of Tanh and which this
+//!   crate does not have: Tanh here always means `tanh`
 //!
 //! Rejected at load, with [`Error::UnsupportedFeature`] or
 //! [`Error::UnsupportedActivation`]:
@@ -145,7 +151,8 @@
 //! - Multi-channel input (`in_channels != 1`)
 //! - A post-stack head with `out_channels != 1`
 //! - Mixed gating modes within one layer array
-//! - Activations outside the implemented set
+//! - NAM Core's other two activations, LeakyHardtanh and PReLU, and any name
+//!   outside its eleven
 //!
 //! Structurally inconsistent files are rejected at load too, rather than surfacing
 //! later: a conditioning width that disagrees with the `condition_dsp` output (or,

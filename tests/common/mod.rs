@@ -1,4 +1,5 @@
-//! The parity bounds, shared by `tests/parity.rs` and `tests/prewarm.rs`.
+//! The parity bounds, shared by `tests/parity.rs`, `tests/prewarm.rs` and
+//! `tests/activations.rs`.
 //!
 //! Parity is two bounds on the difference from a reference (see "Design contract" in
 //! the crate docs):

@@ -5,7 +5,21 @@
 
 use crate::error::Error;
 
+/// The coefficients of NAM Core's `fast_tanh` (`NAM/activations.h`), which is what
+/// a file means by `Fasttanh`: see [`fasttanh`]. NAM Core writes them to 15
+/// digits, `2.45550750702956`, `0.893229853513558`, `0.821226666969744`,
+/// `2.44506634652299` and `0.814642734961073`, as `float` literals. These are the
+/// same five `f32` values at the digits an `f32` holds.
+const FASTTANH_A: f32 = 2.455_507_5;
+const FASTTANH_B: f32 = 0.893_229_84;
+const FASTTANH_C: f32 = 0.821_226_66;
+const FASTTANH_D: f32 = 2.445_066_5;
+const FASTTANH_E: f32 = 0.814_642_7;
+
 /// Pointwise activation applied after the dilated conv + mix-in.
+///
+/// Each variant is one of the names a `.nam` file gives an activation, which are
+/// NAM Core's (`NAM/activations.cpp`) and, `Fasttanh` aside, `torch.nn`'s.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Activation {
     Tanh,
@@ -13,6 +27,17 @@ pub(super) enum Activation {
     Sigmoid,
     /// LeakyReLU with the given negative slope (`x > 0 ? x : slope*x`).
     LeakyRelu(f32),
+    /// `Hardtanh`: `x` clamped to `[-1, 1]`.
+    HardTanh,
+    /// `Softsign`: `x / (1 + |x|)`.
+    Softsign,
+    /// `SiLU`, also called swish: `x * sigmoid(x)`.
+    Silu,
+    /// `Hardswish`: `x * clamp(x + 3, 0, 6) / 6`.
+    HardSwish,
+    /// `Fasttanh`: NAM Core's rational approximation of `tanh`, as a curve of its
+    /// own. See [`fasttanh`].
+    FastTanh,
 }
 
 impl Activation {
@@ -27,6 +52,11 @@ impl Activation {
                 "ReLU" => Ok(Self::Relu),
                 "Sigmoid" => Ok(Self::Sigmoid),
                 "LeakyReLU" => Ok(Self::LeakyRelu(negative_slope.unwrap_or(0.01))),
+                "Hardtanh" => Ok(Self::HardTanh),
+                "Softsign" => Ok(Self::Softsign),
+                "SiLU" => Ok(Self::Silu),
+                "Hardswish" => Ok(Self::HardSwish),
+                "Fasttanh" => Ok(Self::FastTanh),
                 other => Err(Error::UnsupportedActivation(other.to_string())),
             },
             ActivationSpec::Unsupported(v) => {
@@ -48,6 +78,11 @@ impl Activation {
                     slope * x
                 }
             }
+            Self::HardTanh => hard_tanh(x),
+            Self::Softsign => softsign(x),
+            Self::Silu => silu(x),
+            Self::HardSwish => hard_swish(x),
+            Self::FastTanh => fasttanh(x),
         }
     }
 
@@ -87,6 +122,14 @@ impl Activation {
                 .iter()
                 .enumerate()
                 .for_each(|(i, &x)| f(i, if x > 0.0 { x } else { slope * x })),
+            Self::HardTanh => xs.iter().enumerate().for_each(|(i, &x)| f(i, hard_tanh(x))),
+            Self::Softsign => xs.iter().enumerate().for_each(|(i, &x)| f(i, softsign(x))),
+            Self::Silu => xs.iter().enumerate().for_each(|(i, &x)| f(i, silu(x))),
+            Self::HardSwish => xs
+                .iter()
+                .enumerate()
+                .for_each(|(i, &x)| f(i, hard_swish(x))),
+            Self::FastTanh => xs.iter().enumerate().for_each(|(i, &x)| f(i, fasttanh(x))),
         }
     }
 
@@ -103,6 +146,14 @@ impl Activation {
                 .iter_mut()
                 .zip(xs)
                 .for_each(|(o, &x)| *o = if x > 0.0 { x } else { slope * x }),
+            Self::HardTanh => out.iter_mut().zip(xs).for_each(|(o, &x)| *o = hard_tanh(x)),
+            Self::Softsign => out.iter_mut().zip(xs).for_each(|(o, &x)| *o = softsign(x)),
+            Self::Silu => out.iter_mut().zip(xs).for_each(|(o, &x)| *o = silu(x)),
+            Self::HardSwish => out
+                .iter_mut()
+                .zip(xs)
+                .for_each(|(o, &x)| *o = hard_swish(x)),
+            Self::FastTanh => out.iter_mut().zip(xs).for_each(|(o, &x)| *o = fasttanh(x)),
         }
     }
 
@@ -116,6 +167,11 @@ impl Activation {
             Self::LeakyRelu(slope) => xs
                 .iter_mut()
                 .for_each(|x| *x = if *x > 0.0 { *x } else { slope * *x }),
+            Self::HardTanh => xs.iter_mut().for_each(|x| *x = hard_tanh(*x)),
+            Self::Softsign => xs.iter_mut().for_each(|x| *x = softsign(*x)),
+            Self::Silu => xs.iter_mut().for_each(|x| *x = silu(*x)),
+            Self::HardSwish => xs.iter_mut().for_each(|x| *x = hard_swish(*x)),
+            Self::FastTanh => xs.iter_mut().for_each(|x| *x = fasttanh(*x)),
         }
     }
 }
@@ -209,6 +265,62 @@ pub(crate) fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// `Hardtanh`: `x` clamped to `[-1, 1]`. NaN stays NaN, as in NAM Core.
+#[inline(always)]
+fn hard_tanh(x: f32) -> f32 {
+    x.clamp(-1.0, 1.0)
+}
+
+/// `Softsign`: `x / (1 + |x|)`. An infinite `x` gives NaN (`inf / inf`), as in NAM
+/// Core.
+#[inline(always)]
+fn softsign(x: f32) -> f32 {
+    x / (1.0 + x.abs())
+}
+
+/// `SiLU`, also called swish: `x * sigmoid(x)`, through the [`sigmoid`] above.
+///
+/// That sigmoid stops shrinking at `e^-80`, about `1.8e-35`, where NAM Core's
+/// reaches 0 once `x` is below about -89. So for a large negative `x` this gives
+/// `x * 1.8e-35` where NAM Core gives 0. The two are under `2e-15` apart up to
+/// `|x| = 1e20`, which no working model produces.
+#[inline(always)]
+fn silu(x: f32) -> f32 {
+    x * sigmoid(x)
+}
+
+/// `Hardswish`: `x * clamp(x + 3, 0, 6) / 6`, in NAM Core's order of operations.
+#[inline(always)]
+fn hard_swish(x: f32) -> f32 {
+    x * (x + 3.0).clamp(0.0, 6.0) * (1.0 / 6.0)
+}
+
+/// `Fasttanh`: NAM Core's `fast_tanh`, a rational approximation of `tanh`,
+///
+/// ```text
+/// x (A + A|x| + (B + C|x|) x^2) / (D + (D + x^2) |x + E x |x||)
+/// ```
+///
+/// in NAM Core's order of operations. It is up to `4.4e-4` from `tanh` on
+/// `[-8, 8]` and further beyond, since it tends to `C / E`, about 1.008, and not
+/// to 1. That is far outside the parity bounds, so a file that names `Fasttanh`
+/// has to get this curve and not the [`tanh`] above. (That one is this crate's own
+/// and stays within `APPROX_ERROR_BOUND` of the exact function. It has nothing to
+/// do with NAM Core's `enable_fast_tanh` switch either, which swaps this curve in
+/// for `Tanh` and which this crate does not have.)
+///
+/// Past about `|x| = 4.5e9` the numerator and the denominator overflow: the result
+/// is infinite, and from about `4.6e9` it is NaN (`inf / inf`), where `tanh`
+/// gives 1. NAM Core does the same, and the NaN is kept: an input that large is
+/// already a broken model.
+#[inline(always)]
+fn fasttanh(x: f32) -> f32 {
+    let ax = x.abs();
+    let x2 = x * x;
+    (x * (FASTTANH_A + FASTTANH_A * ax + (FASTTANH_B + FASTTANH_C * ax) * x2))
+        / (FASTTANH_D + (FASTTANH_D + x2) * (x + FASTTANH_E * x * ax).abs())
+}
+
 /// How far the fast [`tanh`] and [`sigmoid`] may be from the exact functions, at
 /// any input. `fast_tanh_and_sigmoid_stay_close_to_f64` holds them to it. A test of
 /// anything computed through them has to allow at least this much: a tighter bound
@@ -219,6 +331,37 @@ pub(super) const APPROX_ERROR_BOUND: f64 = 3e-7;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every activation, for the tests that hold the slice paths to [`Activation::apply`].
+    const ALL: [Activation; 9] = [
+        Activation::Tanh,
+        Activation::Relu,
+        Activation::Sigmoid,
+        Activation::LeakyRelu(0.1),
+        Activation::HardTanh,
+        Activation::Softsign,
+        Activation::Silu,
+        Activation::HardSwish,
+        Activation::FastTanh,
+    ];
+
+    /// The five activations whose curves NAM Core's oracle recorded, with the stem
+    /// of each one's fixture files.
+    const ORACLED: [(Activation, &str); 5] = [
+        (Activation::HardTanh, "hardtanh"),
+        (Activation::Softsign, "softsign"),
+        (Activation::Silu, "silu"),
+        (Activation::HardSwish, "hardswish"),
+        (Activation::FastTanh, "fasttanh"),
+    ];
+
+    fn fixture_samples(name: &str) -> Vec<f32> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
 
     #[test]
     fn from_spec_resolves_named_activations() {
@@ -251,13 +394,33 @@ mod tests {
             .unwrap(),
             Activation::LeakyRelu(0.2)
         );
+        assert_eq!(
+            Activation::from_spec(&named("Hardtanh")).unwrap(),
+            Activation::HardTanh
+        );
+        assert_eq!(
+            Activation::from_spec(&named("Softsign")).unwrap(),
+            Activation::Softsign
+        );
+        assert_eq!(
+            Activation::from_spec(&named("SiLU")).unwrap(),
+            Activation::Silu
+        );
+        assert_eq!(
+            Activation::from_spec(&named("Hardswish")).unwrap(),
+            Activation::HardSwish
+        );
+        assert_eq!(
+            Activation::from_spec(&named("Fasttanh")).unwrap(),
+            Activation::FastTanh
+        );
     }
 
     #[test]
     fn from_spec_rejects_unknown_and_unsupported() {
         use crate::model::ActivationSpec;
         let bad_name = ActivationSpec::Named {
-            name: "Softsign".into(),
+            name: "NotAnActivation".into(),
             negative_slope: None,
         };
         assert!(matches!(
@@ -327,12 +490,7 @@ mod tests {
     #[test]
     fn apply_slice_builds_agree_bit_for_bit() {
         let xs: Vec<f32> = (-4000..=4000).map(|i| i as f32 * 0.01).collect();
-        for act in [
-            Activation::Tanh,
-            Activation::Relu,
-            Activation::Sigmoid,
-            Activation::LeakyRelu(0.1),
-        ] {
+        for act in ALL {
             let mut portable = xs.clone();
             act.apply_slice_with(&mut portable);
             let mut dispatched = xs.clone();
@@ -346,12 +504,7 @@ mod tests {
     #[test]
     fn apply_slice_matches_apply() {
         let xs: Vec<f32> = (-40..=40).map(|i| i as f32 * 0.25).collect();
-        for act in [
-            Activation::Tanh,
-            Activation::Relu,
-            Activation::Sigmoid,
-            Activation::LeakyRelu(0.1),
-        ] {
+        for act in ALL {
             let mut got = xs.clone();
             act.apply_slice(&mut got);
             for (&x, &g) in xs.iter().zip(&got) {
@@ -363,17 +516,77 @@ mod tests {
     #[test]
     fn apply_slice_into_matches_apply() {
         let xs: Vec<f32> = (-40..=40).map(|i| i as f32 * 0.25).collect();
-        for act in [
-            Activation::Tanh,
-            Activation::Relu,
-            Activation::Sigmoid,
-            Activation::LeakyRelu(0.1),
-        ] {
+        for act in ALL {
             let mut got = vec![0.0; xs.len()];
             act.apply_slice_into(&xs, &mut got);
             for (&x, &g) in xs.iter().zip(&got) {
                 assert_eq!(g, act.apply(x), "{act:?} at {x}");
             }
         }
+    }
+
+    /// NAM Core's own curve for each new activation: `expected_activation_*.json` is
+    /// its output for a model that computes nothing but the activation, over every
+    /// multiple of 1/128 in `[-8, 8]` (`tests/fixtures/make_activation_fixtures.py`).
+    /// Four of the five are a handful of `f32` operations in NAM Core's order, so
+    /// they reproduce its values exactly. (Compared as values, not bits: the
+    /// fixture's JSON does not keep the sign of a zero.)
+    #[test]
+    fn hardtanh_softsign_hardswish_and_fasttanh_give_namcore_values_exactly() {
+        let xs = fixture_samples("input_activation_sweep.json");
+        for (act, stem) in ORACLED {
+            if act == Activation::Silu {
+                continue;
+            }
+            let want = fixture_samples(&format!("expected_activation_{stem}.json"));
+            assert_eq!(xs.len(), want.len());
+            for (&x, &w) in xs.iter().zip(&want) {
+                let got = act.apply(x);
+                assert_eq!(got, w, "{act:?} at {x}");
+            }
+        }
+    }
+
+    /// SiLU goes through this crate's [`sigmoid`], which is within
+    /// `APPROX_ERROR_BOUND` of the exact one, and so does not give NAM Core's bits.
+    /// It gives NAM Core's values to within that bound scaled by `|x|`, plus a
+    /// rounding of the product.
+    #[test]
+    fn silu_stays_within_the_sigmoid_bound_of_namcore() {
+        let xs = fixture_samples("input_activation_sweep.json");
+        let want = fixture_samples("expected_activation_silu.json");
+        assert_eq!(xs.len(), want.len());
+        for (&x, &w) in xs.iter().zip(&want) {
+            let got = Activation::Silu.apply(x);
+            // NAM Core's own `expf` is not exact either: allow it the same bound.
+            let limit = 2.0 * APPROX_ERROR_BOUND * f64::from(x.abs()) + f64::from(f32::EPSILON);
+            let err = f64::from((got - w).abs());
+            assert!(err <= limit, "SiLU at {x}: {got} vs {w}, off by {err:e}");
+        }
+    }
+
+    /// The sweep the oracle ran has to reach what is particular to each curve: both
+    /// corners of the two piecewise activations, and zero.
+    #[test]
+    fn the_oracled_sweep_covers_the_corners() {
+        let xs = fixture_samples("input_activation_sweep.json");
+        for corner in [-3.0_f32, -1.0, 0.0, 1.0, 3.0] {
+            assert!(xs.contains(&corner), "sweep misses {corner}");
+        }
+        assert_eq!(xs.first(), Some(&-8.0));
+        assert_eq!(xs.last(), Some(&8.0));
+    }
+
+    /// NaN stays NaN through every new activation, as it does in NAM Core.
+    /// Fasttanh also turns an input large enough to overflow its numerator and
+    /// denominator into NaN, and Softsign an infinite one: see [`fasttanh`] and
+    /// [`softsign`].
+    #[test]
+    fn new_activations_keep_nan() {
+        for (act, _) in ORACLED {
+            assert!(act.apply(f32::NAN).is_nan(), "{act:?}");
+        }
+        assert!(Activation::FastTanh.apply(1e20).is_nan());
+        assert!(Activation::Softsign.apply(f32::INFINITY).is_nan());
     }
 }

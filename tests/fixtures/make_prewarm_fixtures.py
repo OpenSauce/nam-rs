@@ -87,6 +87,8 @@ from oracle_gen import prewarm_samples, run_oracle  # noqa: E402
 # settles the inner WaveNet with that model's own count; nam-rs runs the file as the
 # full-width WaveNet and reports that inner count.
 MODELS = [
+    "a2_activations_blended.nam",
+    "a2_activations_gated.nam",
     "a2_blended.nam",
     "a2_bottleneck.nam",
     "a2_film.nam",
@@ -96,6 +98,11 @@ MODELS = [
     "a2_head_dilation.nam",
     "a2_layer1x1_film_gated.nam",
     "a2_layer1x1_film_none.nam",
+    "activation_fasttanh.nam",
+    "activation_hardswish.nam",
+    "activation_hardtanh.nam",
+    "activation_silu.nam",
+    "activation_softsign.nam",
     "condition_dsp_linear.nam",
     "condition_dsp_lstm.nam",
     "condition_dsp_mono.nam",
@@ -108,6 +115,7 @@ MODELS = [
     "lstm_unsettled_no_rate.nam",
     "namcore_a2.nam",
     "post_stack_head.nam",
+    "post_stack_head_hardswish.nam",
     "reference.nam",
     "reference_lstm.nam",
     "reference_lstm_standard.nam",

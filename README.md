@@ -138,9 +138,9 @@ one.
 - **Sequential**: complete models in series in one file, such as an amp model followed
   by an impulse response.
 
-Not supported yet: the ConvNet architecture, activations other
-than Tanh, ReLU, Sigmoid and LeakyReLU, and multi-channel input. A file that needs one of
-these fails at load with an `Error` that names it. The
+Not supported yet: the ConvNet architecture, the LeakyHardtanh and PReLU activations,
+and multi-channel input. A file that needs one of these fails at load with an `Error`
+that names it. The
 [crate docs](https://docs.rs/nam-rs) list exactly what is accepted and rejected, and
 [#33](https://github.com/OpenSauce/nam-rs/issues/33) tracks the remaining gap to NAM
 Core.

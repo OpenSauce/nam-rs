@@ -11,12 +11,14 @@ use serde::Deserialize;
 
 use crate::error::Error;
 
-/// How a layer-array's `activation` field was specified in the `.nam`.
+/// One activation as a `.nam` file specifies it, in an `activation` or
+/// `secondary_activation` field.
 ///
 /// NAM A1 writes a bare string (`"Tanh"`); A2 may write a dict
-/// (`{"type": "LeakyReLU", "negative_slope": 0.01}`). A per-layer *list* (a
-/// distinct activation per layer) is not modeled and is captured as
-/// [`ActivationSpec::Unsupported`], which the runtime rejects with
+/// (`{"type": "LeakyReLU", "negative_slope": 0.01}`). A layer array's list of
+/// them, one per layer, is parsed into one of these per layer. A value that is
+/// neither a string nor such a dict is captured as
+/// [`ActivationSpec::Unsupported`], which building a [`crate::Model`] refuses with
 /// [`crate::Error::UnsupportedFeature`] rather than silently mis-running.
 ///
 /// `#[non_exhaustive]` so a new shape doesn't break downstream `match`es: give a
@@ -41,7 +43,9 @@ pub enum ActivationSpec {
         /// runtime applies NAM's default of `0.01`.
         negative_slope: Option<f32>,
     },
-    /// A shape this crate does not model (e.g. a per-layer activation list).
+    /// A value that is not one activation: neither a name nor a dict with a
+    /// `type`. A number, for instance, or a `null` or a list where a gated layer's
+    /// `secondary_activation` has to name one.
     Unsupported(serde_json::Value),
 }
 
@@ -1120,8 +1124,21 @@ pub struct LayerArrayConfig {
     pub activations: Vec<ActivationSpec>,
     /// Per-layer gating modes (length == `dilations.len()`).
     pub gating_modes: Vec<GatingMode>,
-    /// Per-layer secondary activations (for gating); element may be the default
-    /// (a `Named{"Sigmoid"}`) where unspecified. Length == `dilations.len()`.
+    /// Per-layer gate activations: what a GATED or BLENDED layer passes its gate
+    /// channels through. Length == `dilations.len()`.
+    ///
+    /// This is the file's `secondary_activation` where NAM Core reads that key,
+    /// which is for a layer that `gating_mode` gates, and `Named{"Sigmoid"}`
+    /// everywhere else: for such a layer when the key is absent, for a layer with
+    /// no gate whatever the file holds there, and for every layer of an array that
+    /// has no `gating_mode`, where the older `gated` key decides and a gate is
+    /// always a Sigmoid. (When an array has both keys, `gating_mode` is the one
+    /// that counts, as in NAM Core.)
+    ///
+    /// An element is [`ActivationSpec::Unsupported`] where a gated layer's value
+    /// is not one activation: a `null`, a number, or, under a single
+    /// `gating_mode`, a list, which is then repeated for every layer. Building a
+    /// [`crate::Model`] refuses such a file, as NAM Core does.
     pub secondary_activations: Vec<ActivationSpec>,
     /// Grouped-conv groups for the dilated conv.
     pub groups_input: usize,
@@ -1198,7 +1215,9 @@ pub(crate) struct RawLayerArrayConfig {
     gating_mode: Option<serde_json::Value>,
     #[serde(default)]
     gated: Option<bool>,
-    #[serde(default)]
+    /// `None` only when the key is absent: a `null` is kept as a value, since NAM
+    /// Core tells the two apart on a gated layer.
+    #[serde(default, deserialize_with = "present_value")]
     secondary_activation: Option<serde_json::Value>,
     #[serde(default)]
     groups_input: Option<usize>,
@@ -1269,8 +1288,14 @@ impl RawLayerArrayConfig {
             (None, _) => vec![GatingMode::None; n],
         };
 
-        let secondary_activations = match &self.secondary_activation {
-            Some(v) => broadcast_secondary(v, n)?,
+        let secondary_activations = match &self.gating_mode {
+            Some(gating_mode) => gate_activations(
+                gating_mode.is_array(),
+                &gating_modes,
+                self.secondary_activation.as_ref(),
+            )?,
+            // With the older `gated` key, or neither key, NAM Core never reads
+            // `secondary_activation`: a gate is a Sigmoid whatever the file holds.
             None => vec![default_sigmoid(); n],
         };
 
@@ -1408,6 +1433,15 @@ impl RawLayerArrayConfig {
     }
 }
 
+/// Deserializes a key that is present as `Some`, a JSON `null` included. With
+/// `#[serde(default)]` an absent key stays `None`.
+fn present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
 /// A `Named{"Sigmoid"}` activation, the gating secondary default.
 fn default_sigmoid() -> ActivationSpec {
     ActivationSpec::Named {
@@ -1448,16 +1482,47 @@ fn broadcast_activations(v: &serde_json::Value, n: usize) -> Result<Vec<Activati
     broadcast(v, n, "activation", parse_activation)
 }
 
-/// Broadcast/expand `secondary_activation`; JSON `null` elements become the
-/// Sigmoid default (NAMCore's default secondary).
-fn broadcast_secondary(v: &serde_json::Value, n: usize) -> Result<Vec<ActivationSpec>, String> {
-    broadcast(v, n, "secondary_activation", |e| {
-        if e.is_null() {
-            Ok(default_sigmoid())
-        } else {
-            parse_activation(e)
+/// The gate activation of each layer of an array that has a `gating_mode`, read
+/// from `secondary_activation` the way NAM Core reads it (`NAM/wavenet/model.cpp`,
+/// v0.6.0). `modes` is the parsed `gating_mode`, one per layer, and
+/// `gating_mode_is_list` says whether the file wrote it as a list.
+///
+/// - A layer with no gate does not read the key. It gets the Sigmoid default, which
+///   is never run, so whatever the file holds there loads.
+/// - A GATED or BLENDED layer reads it: its own element when both keys are lists,
+///   and otherwise the whole value, which then has to be one activation. No key
+///   means Sigmoid. A `null`, a number, or a list where one activation is wanted
+///   comes back as [`ActivationSpec::Unsupported`], which building a model refuses,
+///   as NAM Core refuses the file.
+/// - A list is held to the number of layers only when `gating_mode` is a list too,
+///   and then whether or not any layer is gated.
+fn gate_activations(
+    gating_mode_is_list: bool,
+    modes: &[GatingMode],
+    secondary: Option<&serde_json::Value>,
+) -> Result<Vec<ActivationSpec>, String> {
+    let per_layer = match secondary {
+        Some(serde_json::Value::Array(items)) if gating_mode_is_list => {
+            if items.len() != modes.len() {
+                return Err(format!(
+                    "secondary_activation list length {} != number of layers {}",
+                    items.len(),
+                    modes.len()
+                ));
+            }
+            Some(items)
         }
-    })
+        _ => None,
+    };
+    modes
+        .iter()
+        .enumerate()
+        .map(|(i, mode)| match (mode, secondary, per_layer) {
+            (GatingMode::None, _, _) | (_, None, _) => Ok(default_sigmoid()),
+            (_, _, Some(items)) => parse_activation(&items[i]),
+            (_, Some(whole), None) => parse_activation(whole),
+        })
+        .collect()
 }
 
 /// Broadcast a single gating name or expand a per-layer list to length `n`.
@@ -1534,6 +1599,118 @@ mod layer_array_normalize_tests {
         assert_eq!(la.bottleneck, 3);
         assert_eq!(la.activations.len(), 3);
         assert!(!la.conv_pre_film.active);
+    }
+
+    /// A two-layer array with the given gating keys and `secondary_activation`.
+    fn gate_layer(extra: serde_json::Value) -> Result<LayerArrayConfig, String> {
+        let mut layer = serde_json::json!({
+            "input_size": 1, "condition_size": 1, "channels": 2, "head_size": 1,
+            "kernel_size": 3, "dilations": [1, 2], "activation": "Tanh",
+            "head_bias": false
+        });
+        for (key, value) in extra.as_object().expect("an object of extra keys") {
+            layer[key.as_str()] = value.clone();
+        }
+        let raw: RawLayerArrayConfig = serde_json::from_value(layer).unwrap();
+        raw.normalize()
+    }
+
+    fn named(name: &str) -> ActivationSpec {
+        ActivationSpec::Named {
+            name: name.into(),
+            negative_slope: None,
+        }
+    }
+
+    /// NAM Core reads `secondary_activation` only for a layer that `gating_mode`
+    /// gates (`tests/secondary_activation.rs` holds the whole table against the
+    /// oracle). Everywhere else the parsed value is the Sigmoid default, whatever
+    /// the file holds.
+    #[test]
+    fn secondary_activation_is_not_read_where_nam_core_does_not_read_it() {
+        let sigmoids = vec![named("Sigmoid"); 2];
+        for junk in [
+            serde_json::json!(""),
+            serde_json::json!("NotAnActivation"),
+            serde_json::json!(5),
+            serde_json::json!(null),
+            serde_json::json!(["", ""]),
+            serde_json::json!(["Tanh"]),
+        ] {
+            for gating in [
+                serde_json::json!({"gating_mode": "none"}),
+                serde_json::json!({}),
+                serde_json::json!({"gated": false}),
+                serde_json::json!({"gated": true}),
+            ] {
+                let mut keys = gating.clone();
+                keys["secondary_activation"] = junk.clone();
+                let la = gate_layer(keys).unwrap_or_else(|e| panic!("{gating} {junk}: {e}"));
+                assert_eq!(la.secondary_activations, sigmoids, "{gating} {junk}");
+            }
+        }
+        // A list of ungated layers does not read the values either, but there a
+        // list of the wrong length is an error, as in NAM Core.
+        let la = gate_layer(serde_json::json!({
+            "gating_mode": ["none", "none"], "secondary_activation": ["", 5]
+        }))
+        .unwrap();
+        assert_eq!(la.secondary_activations, sigmoids);
+        let err = gate_layer(serde_json::json!({
+            "gating_mode": ["none", "none"], "secondary_activation": ["Tanh"]
+        }))
+        .unwrap_err();
+        assert!(err.contains("secondary_activation list length 1"), "{err}");
+    }
+
+    #[test]
+    fn secondary_activation_is_read_for_a_gated_layer() {
+        let gate = |keys: serde_json::Value| gate_layer(keys).unwrap().secondary_activations;
+
+        // No key: Sigmoid.
+        assert_eq!(
+            gate(serde_json::json!({"gating_mode": "gated"})),
+            vec![named("Sigmoid"); 2]
+        );
+        // One activation serves every gated layer, under either form of gating_mode.
+        for gating_mode in [
+            serde_json::json!("blended"),
+            serde_json::json!(["gated", "gated"]),
+        ] {
+            assert_eq!(
+                gate(serde_json::json!({
+                    "gating_mode": gating_mode, "secondary_activation": {"type": "Tanh"}
+                })),
+                vec![named("Tanh"); 2]
+            );
+        }
+        // Two lists pair up layer by layer.
+        assert_eq!(
+            gate(serde_json::json!({
+                "gating_mode": ["gated", "gated"], "secondary_activation": ["Tanh", "ReLU"]
+            })),
+            vec![named("Tanh"), named("ReLU")]
+        );
+        // What NAM Core cannot read as one activation is kept as `Unsupported`,
+        // which building a model refuses: a null, and a list under a single mode.
+        assert_eq!(
+            gate(serde_json::json!({
+                "gating_mode": ["gated", "gated"], "secondary_activation": [null, "Tanh"]
+            })),
+            vec![
+                ActivationSpec::Unsupported(serde_json::Value::Null),
+                named("Tanh")
+            ]
+        );
+        assert_eq!(
+            gate(serde_json::json!({"gating_mode": "gated", "secondary_activation": null})),
+            vec![ActivationSpec::Unsupported(serde_json::Value::Null); 2]
+        );
+        let list = serde_json::json!(["Tanh", "Tanh"]);
+        assert_eq!(
+            gate(serde_json::json!({"gating_mode": "gated", "secondary_activation": list})),
+            vec![ActivationSpec::Unsupported(list.clone()); 2]
+        );
     }
 
     /// The two nested-head configs of NAM Core's own parser test

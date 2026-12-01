@@ -125,14 +125,17 @@ moved: update the two constants in `src/model.rs`, the tables, the message on
 `Error::UnsupportedVersion` and the "File versions" section of the crate doc together.
 The test skips when the binary is not built, so CI never runs it.
 
-Two more tests put files through the live binary, and skip without it, in the same way.
-Run them after moving the pin too:
+Three more tests put files through the live binary, and skip without it, in the same
+way. Run them after moving the pin too:
 
     cargo test --test crafted_files nam_core_gives_these_verdicts_on_the_sequential_load_rules
+    cargo test --test secondary_activation nam_core_agrees_with_the_table
     cargo test --test prewarm namcore_starts_a_sequential_short_of_settled_on_a_short_buffer
 
 The first holds NAM Core's verdict on each Sequential load rule, including the files it
-loads and nam-rs refuses. The second pins a difference nam-rs keeps on purpose: NAM Core
+loads and nam-rs refuses. The second holds where NAM Core reads a layer array's
+`secondary_activation` and where it ignores the key, for every form of gating against
+every kind of value. The third pins a difference nam-rs keeps on purpose: NAM Core
 prewarms a Sequential for a length that depends on the buffer size it is reset with, so
 with a short buffer it does not start settled. If that test fails, NAM Core has changed
 how it settles a chain, and "The reference for a chain" on `Sequential` needs reading

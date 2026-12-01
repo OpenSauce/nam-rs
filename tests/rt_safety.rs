@@ -153,6 +153,35 @@ fn a2_synthetic_process_buffer_does_not_allocate() {
 }
 
 #[test]
+fn hardtanh_softsign_silu_hardswish_and_fasttanh_do_not_allocate() {
+    // The two WaveNets that use all five as primary and as gate activations, and the
+    // one with Hardswish in its post-stack head: the block path and the per-sample
+    // path, which reach an activation through different code.
+    for name in [
+        "a2_activations_gated.nam",
+        "a2_activations_blended.nam",
+        "post_stack_head_hardswish.nam",
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let json = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let model = NamModel::from_json_str(&json).unwrap();
+        let mut m = Model::from_nam(&model).unwrap_or_else(|e| panic!("{name} builds: {e}"));
+        let mut buffer = vec![0.1_f32; 2048];
+
+        m.process_buffer(&mut buffer); // warm up off-guard
+        assert_no_alloc(|| {
+            m.process_buffer(&mut buffer);
+            for x in &mut buffer[..64] {
+                *x = m.process_sample(*x);
+            }
+            m.reset();
+        });
+    }
+}
+
+#[test]
 fn lstm_process_buffer_does_not_allocate() {
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference_lstm.nam");

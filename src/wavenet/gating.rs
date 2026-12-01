@@ -340,6 +340,11 @@ mod tests {
             Activation::Sigmoid,
             Activation::Relu,
             Activation::LeakyRelu(0.1),
+            Activation::HardTanh,
+            Activation::Softsign,
+            Activation::Silu,
+            Activation::HardSwish,
+            Activation::FastTanh,
         ];
         for mode in [GatingMode::None, GatingMode::Gated, GatingMode::Blended] {
             for primary in acts {

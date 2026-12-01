@@ -62,6 +62,55 @@ These files pin nam-rs to the reference NAM WaveNet forward pass.
 | `expected_sequential_standard_linear_long.json` | NAM Core v0.6.0 oracle output for it, **settled**: run on all 12288 samples of `input_namcore_a2.json` in one buffer, the first 4096 samples of output kept. The reference for nam-rs. |
 | `expected_sequential_standard_linear_long_buffer_2048.json` | NAM Core v0.6.0 oracle output for it reset with a **2048-sample buffer**, the NAM plugin's: run on the first 2048 samples of the same input. NAM Core is not settled here, and nam-rs is held to *not* matching it. |
 | `expected_sequential_wavenet_linear_zero_init.json`, `expected_sequential_unsettled_zero_init.json` | NAM Core v0.6.0 oracle output for those two with prewarm **off**, on the same inputs. Reference for `Model::from_nam_without_prewarm` on a chain. |
+| `activation_hardtanh.nam`, `activation_softsign.nam`, `activation_silu.nam`, `activation_hardswish.nam`, `activation_fasttanh.nam` | Self-generated (`make_activation_fixtures.py`): one-channel A1 WaveNets wired so that the output is the named activation of the input and nothing else. |
+| `input_activation_sweep.json`   | The input for those five: every multiple of 1/128 in [-8, 8], 2049 samples. |
+| `expected_activation_*.json`    | NAM Core v0.6.0 oracle output for each on that sweep, which is NAM Core's curve for the activation, point by point. |
+| `a2_activations_gated.nam`, `a2_activations_blended.nam` | Self-generated (`make_activation_fixtures.py`): five-layer A2 WaveNets, GATED and BLENDED, with Hardtanh, Softsign, SiLU, Hardswish and Fasttanh each used once as a primary and once as a secondary activation. Inputs and NAM Core v0.6.0 oracle outputs are `input_a2_activations_*.json` and `expected_a2_activations_*.json`. |
+| `post_stack_head_hardswish.nam` | `post_stack_head.nam` with its head activation swapped from ReLU to Hardswish (`make_activation_fixtures.py`). |
+| `expected_post_stack_head_hardswish.json` | NAM Core v0.6.0 oracle output for it on `input_post_stack_head.json`. |
+
+## Activation fixtures
+
+`make_activation_fixtures.py` emits the fixtures for Hardtanh, Softsign, SiLU, Hardswish
+and Fasttanh and oracles them with NAM Core:
+
+```bash
+bash tests/oracle/build.sh          # build the oracle; re-run when oracle.cpp or the submodule changes
+python3 tests/fixtures/make_activation_fixtures.py
+python3 tests/fixtures/make_prewarm_fixtures.py   # records their prewarm lengths
+```
+
+The oracle is NAM Core for all of them. The Python trainer builds an activation by name
+from `torch.nn` (`nam/models/_activations.py`), and the two agree: on the sweep below,
+`torch.nn` 2.12 in the local `venv` gives NAM Core's values exactly for Hardtanh and
+Softsign and is within `1.2e-7` for Hardswish and `4.8e-7` for SiLU (run by hand, not
+part of this suite). `torch.nn` has no Fasttanh. That name is NAM Core's own, for its
+rational approximation of `tanh`, so the trainer in that `venv` (0.12.3) cannot build a
+model that uses it and NAM Core is the only reference there is.
+
+**The curve fixtures.** An `activation_<name>.nam` has one channel, one layer and a
+kernel of one sample, with every weight 1 or 0, so its pre-activation is the input
+sample exactly and its output is that sample's activation exactly. The generator checks
+the wiring on NAM Core before using it: with ReLU in place, the oracle must return
+`max(x, 0)` for every point of the sweep. The sweep lands on zero and on the corners of
+the two piecewise activations (Hardtanh at -1 and 1, Hardswish at -3 and 3). On it nam-rs
+gives NAM Core's values exactly for Hardtanh, Softsign, Hardswish and Fasttanh, and is
+within `4.8e-7` for SiLU, which goes through this crate's vectorized sigmoid. NAM Core's
+Fasttanh is up to `4.4e-4` from `tanh` on the sweep, so a file naming it needs that curve
+and not `tanh`. These files are in the A1 layout, where `activation` is a bare string.
+
+**The WaveNet fixtures.** The two `a2_activations_*.nam` files give each of five layers
+its own primary and secondary activation, in the dict form (`{"type": "SiLU"}`), so each
+of the five is run as a gate too. Their weights are larger than the other synthetic A2
+fixtures' (0.45 and 0.3, against 0.15) so that the pre-activations leave the stretch
+where Hardtanh is the identity. The generator checks that on NAM Core as well: replacing
+Hardtanh with the identity (a LeakyReLU of slope 1) has to move the oracle's output. It
+moves it by up to 4.9 on the GATED file and 2.1 on the BLENDED one. Both outputs peak
+above 1 (1.23 and 1.72), so they are held to the parity bounds and not to a plain `1e-5`.
+
+`tests/activations.rs` compares all eight models from the first sample, through
+`process_buffer` and through `process_sample`. The unit tests in
+`src/wavenet/activation.rs` read the curve fixtures directly.
 
 ## Linear fixtures
 
@@ -317,9 +366,10 @@ its sources and say to rebuild (see `tests/oracle/README.md`).
 The oracle-derived files are the ones written by `make_a2_synthetic_fixtures.py`,
 `make_conv_head_fixture.py`, `make_condition_dsp.py`, `make_condition_dsp_multi.py`,
 `make_post_stack_head.py`, `make_namcore_a2_fixture.py`, `make_linear_fixtures.py`,
-`make_sequential_fixtures.py`, `make_prewarm_fixtures.py` and
-`make_slimmable_wavenet_fixture.py`. Re-running all ten (the Linear one, then the
-Sequential one, then the prewarm one: each reads the files of the one before)
+`make_sequential_fixtures.py`, `make_activation_fixtures.py`, `make_prewarm_fixtures.py`
+and `make_slimmable_wavenet_fixture.py`. Re-running all eleven (the Linear one, then the
+Sequential one, then the prewarm one: each reads the files of the one before; and the
+post-stack-head one before the activation one, and that before the prewarm one)
 regenerates every one of them and should leave the `.nam`, `input_*.json` and
 `prewarm_samples.json` files unchanged.
 The `expected_output*.json` and `expected_slim_*.json` files come from torch

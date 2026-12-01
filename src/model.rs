@@ -31,7 +31,11 @@ pub enum ActivationSpec {
     /// file, not from building the variant.
     #[non_exhaustive]
     Named {
-        /// Activation name, e.g. `"Tanh"`, `"ReLU"`, `"LeakyReLU"`.
+        /// Activation name as the file gives it, e.g. `"Tanh"`, `"ReLU"`, `"SiLU"`.
+        /// Any name parses. Building a [`crate::Model`] accepts `Tanh`, `ReLU`,
+        /// `Sigmoid`, `LeakyReLU`, `Hardtanh`, `Softsign`, `SiLU`, `Hardswish` and
+        /// `Fasttanh`, and refuses every other, NAM Core's `LeakyHardtanh` and
+        /// `PReLU` included, with [`crate::Error::UnsupportedActivation`].
         name: String,
         /// LeakyReLU negative slope, if the file specified one. `None` → the
         /// runtime applies NAM's default of `0.01`.

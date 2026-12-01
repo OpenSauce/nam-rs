@@ -39,7 +39,8 @@ pub enum Error {
     #[error("unsupported model architecture: {0:?}")]
     UnsupportedArchitecture(String),
 
-    /// A layer's `activation` field names a function this crate does not implement.
+    /// An `activation` field names a function this crate does not implement. The
+    /// crate doc's "A2 feature support" section lists the ones it does.
     #[error("unsupported activation function: {0:?}")]
     UnsupportedActivation(String),
 

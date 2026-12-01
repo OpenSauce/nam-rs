@@ -370,8 +370,8 @@
 //! ## Performance
 //!
 //! Prefer [`Model::process_buffer`] to [`Model::process_sample`]. For a WaveNet the
-//! block path is many times faster; the [README] has measured figures. An LSTM is
-//! recurrent, so its block path is a loop over the per-sample one and no faster.
+//! block path is many times faster; the [README] has measured figures. For an LSTM only
+//! the block path runs its AVX2 build.
 //!
 //! A Linear is convolved directly, in both paths: one multiply and one add per tap
 //! for every sample, vectorized, so the cost grows with the length of the response.
@@ -382,10 +382,10 @@
 //! The block conv keeps one linear history row per input channel and computes four
 //! output channels by eight time steps at a time in registers, sixteen with AVX2 or on
 //! aarch64, so every tap is read straight out of the history. On an x86-64 CPU with
-//! AVX2 the conv tiles, the activations and the gating dispatch at run time to a build
-//! compiled for AVX2; every tile width and both builds produce the same bits. The LSTM
-//! stores its gate matrix transposed, so one input column updates all gates from a
-//! contiguous row.
+//! AVX2 the conv tiles, the activations, the gating and the LSTM's block loop dispatch
+//! at run time to a build compiled for AVX2; every tile width and both builds produce
+//! the same bits. The LSTM stores its gate matrix transposed and pads its gates to
+//! whole vectors.
 //!
 //! Only the vectorized `tanh` and `sigmoid` change the result: by under `1e-6` on the
 //! fixture models driven at 0 dBFS, with the measured error against the reference

@@ -36,6 +36,9 @@ pub struct Lstm {
     /// Whether [`Lstm::capture_settled`] has run, i.e. whether there is a settled
     /// state for [`Lstm::restore_settled`] to copy back.
     settled_captured: bool,
+    /// Use the AVX2 build; tests clear it to compare the builds.
+    #[cfg(target_arch = "x86_64")]
+    avx2: bool,
 }
 
 impl Lstm {
@@ -122,18 +125,48 @@ impl Lstm {
             loudness: model.loudness(),
             input_level_dbu: model.input_level_dbu(),
             output_level_dbu: model.output_level_dbu(),
+            #[cfg(target_arch = "x86_64")]
+            avx2: crate::wavenet::avx2_available(),
         })
     }
 
-    /// Process a buffer of mono samples in place. Allocation-free.
+    /// Process a buffer of mono samples in place. Allocation-free. Uses an AVX2 build
+    /// where the CPU has it; the output is bit-identical to [`Lstm::process_sample`].
     pub fn process_buffer(&mut self, io: &mut [f32]) {
+        #[cfg(target_arch = "x86_64")]
+        if self.avx2 && crate::wavenet::avx2_available() {
+            // SAFETY: the CPU reports AVX2.
+            unsafe { self.process_buffer_avx2(io) };
+            return;
+        }
+        self.process_buffer_with(io);
+    }
+
+    /// [`Self::process_buffer`] compiled with AVX2 enabled.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn process_buffer_avx2(&mut self, io: &mut [f32]) {
+        self.process_buffer_with(io);
+    }
+
+    #[inline(always)]
+    fn process_buffer_with(&mut self, io: &mut [f32]) {
         for s in io.iter_mut() {
-            *s = self.process_sample(*s);
+            *s = self.step(*s);
         }
     }
 
-    /// Process one mono sample. Allocation-free.
+    /// Process one mono sample. Allocation-free. [`Lstm::process_buffer`] is faster.
     pub fn process_sample(&mut self, x: f32) -> f32 {
+        self.step(x)
+    }
+
+    #[inline(always)]
+    fn step(&mut self, x: f32) -> f32 {
         if self.cells.is_empty() {
             return self.head_b;
         }
@@ -410,5 +443,49 @@ mod tests {
         let mut a = [0.5_f32];
         net.process_buffer(&mut a);
         assert!((a[0] - 1.1623).abs() < 1e-3, "got {}", a[0]);
+    }
+
+    /// Both builds give the same bits, padded (18, 5) or not (16).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_and_portable_builds_agree_bit_for_bit() {
+        if !crate::wavenet::avx2_available() {
+            return;
+        }
+        for hidden in [16_usize, 18, 5] {
+            let cfg = LstmConfig {
+                input_size: 1,
+                hidden_size: hidden,
+                num_layers: 2,
+            };
+            let n = expected_weight_count(&cfg).unwrap();
+            let weights: Vec<String> = (0..n)
+                .map(|i| format!("{}", ((i * 37 % 23) as f32 - 11.0) * 0.05))
+                .collect();
+            let json = format!(
+                r#"{{"version": "0.5.4", "architecture": "LSTM",
+                    "config": {{"input_size": 1, "hidden_size": {hidden}, "num_layers": 2}},
+                    "weights": [{}]}}"#,
+                weights.join(",")
+            );
+            let model = NamModel::from_json_str(&json).unwrap();
+            let mut portable = Lstm::new(&model).unwrap();
+            portable.avx2 = false;
+            let mut avx2 = Lstm::new(&model).unwrap();
+            avx2.avx2 = true;
+            let mut t = 0;
+            for len in [128_usize, 1, 37, 512, 3] {
+                let input: Vec<f32> = (t..t + len)
+                    .map(|i| 0.8 * (i as f32 * 0.013).sin())
+                    .collect();
+                let (mut a, mut b) = (input.clone(), input);
+                portable.process_buffer(&mut a);
+                avx2.process_buffer(&mut b);
+                for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "H={hidden} len {len} idx {i}");
+                }
+                t += len;
+            }
+        }
     }
 }

@@ -152,8 +152,8 @@ From `cargo bench`, standard-size fixture models, one core of an AMD Ryzen 7 580
 
 - WaveNet: about 0.9 µs/sample through `process_buffer`, 23× real time at 48 kHz. That
   is around 16× faster than the per-sample path, so prefer whole blocks.
-- LSTM: about 0.8 µs/sample, 26× real time. It is recurrent, so the block path is no
-  faster; `process_buffer` is a loop over `process_sample`.
+- LSTM: recurrent, so one step per sample on either path, but `process_buffer` is the
+  faster one: it adds an AVX2 build to the vectorized cell both paths share.
 
 Numbers vary with CPU and model size, so run `cargo bench` on your own target. The
 [crate docs](https://docs.rs/nam-rs) describe how the block path gets there.

@@ -131,7 +131,10 @@
 //! Supported:
 //!
 //! - FiLM conditioning
-//! - Gating
+//! - Gating, GATED and BLENDED. A gate's activation is the file's
+//!   `secondary_activation`, read where NAM Core reads it: for a layer that
+//!   `gating_mode` gates. For a layer with no gate the key is not read, and a file
+//!   that uses the older `gated` key gates with a Sigmoid whatever the key holds
 //! - Bottleneck and grouped convolutions
 //! - Per-array heads, including multi-tap conv heads and dilated ones
 //!   (`head_dilation`)

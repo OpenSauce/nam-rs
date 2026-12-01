@@ -19,10 +19,13 @@
 //! mono-output.
 
 use crate::error::Error;
-use crate::model::{GatingMode, LayerArrayConfig, NamModel, WaveNetConfig};
+use crate::model::{GatingMode, LayerArrayConfig, ModelConfig, NamModel, WaveNetConfig};
 use crate::reader::Reader;
 
 mod activation;
+pub(crate) use activation::{sigmoid, tanh};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use conv::avx2_available;
 mod array;
 mod conv;
 mod film;
@@ -32,10 +35,62 @@ mod layer;
 
 use activation::Activation;
 use array::LayerArray;
-use conv::{Conv1d, MAX_BLOCK};
+use conv::{history_geometry, Conv1d, MAX_BLOCK};
 use gating::Gating;
 use head::PostStackHead;
 use layer::{Layer, LayerDims, LayerWeights};
+
+/// Silence is pushed through [`WaveNet::prewarm`] in chunks of this many samples, from
+/// a buffer on the stack, so prewarming allocates nothing.
+const PREWARM_CHUNK: usize = 512;
+
+/// The longest receptive field a WaveNet may have, in samples. A config that adds up
+/// to more is refused with [`Error::ConfigTooLarge`] before the model allocates
+/// anything. (A model that is only too long together with its nested
+/// `condition_dsp` is found out once that nested model, which passed this check
+/// itself, has been built.)
+///
+/// The receptive field is the one size in a WaveNet config that the weight count says
+/// nothing about, because a dilation costs no weights. Two costs at load follow from
+/// it all the same. Every sample of it is a column of convolution history to
+/// allocate, and [`Model::from_nam`](crate::Model::from_nam) prewarms the model by
+/// running it over that many samples. With no ceiling, one absurd dilation in a file
+/// aborts the process on a failed allocation, or keeps the loader busy for as long as
+/// the file's author likes.
+///
+/// `2^20` samples is about 22 seconds at 48 kHz. No real model is near it: NAM's
+/// standard WaveNet has a receptive field of 4093 samples and the longest in use run
+/// to the low tens of thousands, which leaves a wide margin even for a model trained
+/// at a high sample rate. At the ceiling a channel of history is about 8 MiB, and
+/// the prewarm of a network the size of the standard one takes about half a second
+/// on a desktop CPU.
+///
+/// Strictly, it is the prewarm length that is held to this: the same sum, started
+/// from the nested `condition_dsp`'s prewarm length where the receptive field starts
+/// from its receptive field. So the ceiling holds for the whole chain, not for each
+/// model in it. The two lengths differ only when an LSTM is nested: it has no
+/// receptive field but prewarms for half a second, so a WaveNet over an LSTM is
+/// refused at a receptive field that much below `2^20`. (Or when a Linear is: its
+/// taps count toward the receptive field and it prewarms for nothing. The receptive
+/// field is held to the ceiling too, so that is the length that decides there.)
+const MAX_RECEPTIVE_FIELD: usize = 1 << 20;
+
+/// The most convolution history one load may allocate, in `f32`s, counted over every
+/// WaveNet in the file: nested `condition_dsp`s and all the submodels of a container
+/// included. A file that needs more is refused with [`Error::ConfigTooLarge`] before
+/// anything is allocated.
+///
+/// [`MAX_RECEPTIVE_FIELD`] bounds the history of one channel of one model. The
+/// allocation is that times the channel count, and again times the number of
+/// submodels, and a file can make either large for a few bytes each. So the total is
+/// bounded too, and as one budget for the whole file, not one per model.
+///
+/// `2^26` values is 256 MiB. (The settled state kept for
+/// [`Model::reset`](crate::Model::reset) is a copy of the live part of each history,
+/// at most half as much again.) NAM's standard WaveNet keeps about 0.3 million
+/// values, a little over 1 MiB, so the budget is more than two hundred times what a
+/// real model uses. A 32-channel model at the receptive-field ceiling about fills it.
+const MAX_HISTORY_FLOATS: usize = 1 << 26;
 
 /// A ready-to-run WaveNet, with all scratch buffers pre-allocated.
 #[derive(Debug)]
@@ -68,6 +123,12 @@ pub struct WaveNet {
     /// Samples of input history the deepest dilated tap reaches back over; equals
     /// the model's warmup length / processing latency in samples.
     receptive_field: usize,
+    /// Samples of silence [`WaveNet::prewarm`] pushes. Equal to `receptive_field`
+    /// unless a nested `condition_dsp` needs longer than its receptive field.
+    prewarm_samples: usize,
+    /// Whether [`WaveNet::capture_settled`] has run, i.e. whether there is a settled
+    /// state for [`WaveNet::restore_settled`] to copy back.
+    settled_captured: bool,
     /// Head-accumulator width of the first array (its incoming head is silence this
     /// wide).
     head_in0: usize,
@@ -98,7 +159,18 @@ impl WaveNet {
     /// Build a runnable model from a parsed `.nam` file.
     ///
     /// All allocation happens here. Fails if the architecture is unsupported, an
-    /// activation is unknown, or the flat weight blob does not match the config.
+    /// activation is unknown, the layer-arrays do not fit together, a `condition_dsp`
+    /// is at another sample rate than the WaveNet (see "Sample rate" in the
+    /// crate-level docs), or the flat weight blob does not match the config. Fails
+    /// with [`Error::ConfigTooLarge`], without building the model, if the prewarm
+    /// length or the convolution history the config asks for is implausibly large;
+    /// that error lists the ceilings.
+    ///
+    /// This is the raw constructor: the model starts from zero-filled history and is
+    /// **not** prewarmed, so its first [`receptive_field`](Self::receptive_field)
+    /// samples are a startup transient. [`Model::from_nam`](crate::Model::from_nam)
+    /// is the one that returns a settled model, as NAM Core's factory does and its
+    /// constructors do not. Call [`WaveNet::prewarm`] to settle a model built here.
     ///
     /// A top-level model is mono-output: this rejects a config whose forward pass
     /// would emit more than one channel (a last-array `head_size > 1` with no
@@ -120,12 +192,26 @@ impl WaveNet {
     fn build(model: &NamModel, allow_multi_output: bool) -> Result<Self, Error> {
         let cfg = match &model.config {
             crate::model::ModelConfig::WaveNet(cfg) => cfg,
-            crate::model::ModelConfig::Lstm(_) | crate::model::ModelConfig::Slimmable(_) => {
+            crate::model::ModelConfig::Lstm(_)
+            | crate::model::ModelConfig::Linear(_)
+            | crate::model::ModelConfig::Slimmable(_)
+            | crate::model::ModelConfig::Sequential(_) => {
                 return Err(Error::UnsupportedArchitecture(model.architecture.clone()))
             }
         };
 
         check_unsupported_features(cfg)?;
+        check_wiring(cfg)?;
+        check_condition_dsp_sample_rate(model, cfg)?;
+
+        // Bound the sizes the weight count cannot, before this model allocates
+        // anything: a dilation costs no weights, so `expected_weight_count` lets any
+        // through. First the history this model and everything nested in it would
+        // allocate, then this model's own receptive field. (The receptive field is
+        // checked again below, once the nested `condition_dsp` is built and its
+        // length is known.)
+        check_history_budget(model)?;
+        receptive_field(cfg, 1)?;
 
         // A top-level model is mono-output. With no post-stack head, a last-array
         // `head_size > 1` would have the mono `process_buffer` silently emit only row 0;
@@ -152,26 +238,39 @@ impl WaveNet {
             None => None,
         };
 
-        // Conditioning width: the condition_dsp's output-channel count (else mono).
-        // NAMCore-parity validation (model.cpp ~line 594): every array's
-        // `condition_size` must match the condition_dsp's output channels, else the
-        // mixin conv would read the wrong number of conditioning rows. This is a
-        // build-time check (off the audio thread), mirroring NAMCore's assert.
+        // Conditioning width: the condition_dsp's output-channel count, else the
+        // model's own input, which is mono. Every array's `condition_size` must match
+        // it, or the mixin conv (and any FiLM) would read the wrong number of
+        // conditioning rows. With a condition_dsp this mirrors NAMCore's check
+        // (model.cpp, the `WaveNet` constructor). Without one NAMCore checks nothing:
+        // its conditioning is then `in_channels` rows wide (`_get_condition_dim`) and
+        // a mismatch goes to Eigen unchecked, so there is no shape to stay compatible
+        // with. A build-time check, off the audio thread.
         let cond_out_ch = condition_dsp
             .as_ref()
             .map_or(1, |m| m.num_output_channels());
-        if let Some(cdsp) = &condition_dsp {
-            let n_out = cdsp.num_output_channels();
-            for (i, la) in cfg.layers.iter().enumerate() {
-                if la.condition_size != n_out {
-                    return Err(Error::UnsupportedFeature(format!(
-                        "condition_size of layer-array {i} ({}) != condition_dsp output \
-                         channels ({n_out})",
-                        la.condition_size
-                    )));
-                }
+        for (i, la) in cfg.layers.iter().enumerate() {
+            if la.condition_size != cond_out_ch {
+                let conditioning = match &condition_dsp {
+                    Some(_) => "condition_dsp output channels",
+                    None => "the mono input that is the conditioning without a condition_dsp",
+                };
+                return Err(Error::UnsupportedFeature(format!(
+                    "condition_size of layer-array {i} ({}) != {conditioning} ({cond_out_ch})",
+                    la.condition_size
+                )));
             }
         }
+
+        // The receptive field starts from the condition_dsp's (else 1), as NAMCore's
+        // prewarm does. The prewarm length is the same sum started from the
+        // condition_dsp's PREWARM length, which is longer than its receptive field
+        // when it is recurrent. Both are held to `MAX_RECEPTIVE_FIELD` here, before
+        // this model allocates anything of its own.
+        let rf_base = condition_dsp.as_ref().map_or(1, |m| m.receptive_field());
+        let prewarm_base = condition_dsp.as_ref().map_or(1, |m| m.prewarm_samples());
+        let rf = receptive_field(cfg, rf_base)?;
+        let prewarm_samples = receptive_field(cfg, prewarm_base)?;
 
         let expected = expected_weight_count(cfg)?;
         if expected != model.weights.len() {
@@ -242,10 +341,6 @@ impl WaveNet {
             .map_or(0, |h| h.in_channels())
             .max(1);
 
-        // condition_dsp's prewarm seeds the RF accumulator (else 1). Compute before
-        // moving `condition_dsp` into the struct.
-        let rf_base = condition_dsp.as_ref().map_or(1, |m| m.receptive_field());
-
         Ok(Self {
             arrays,
             post_stack_head,
@@ -254,7 +349,9 @@ impl WaveNet {
             cond_out_ch,
             cond_dsp_out: vec![0.0; cond_out_ch * MAX_BLOCK],
             head_scale,
-            receptive_field: receptive_field(cfg, rf_base),
+            receptive_field: rf,
+            prewarm_samples,
+            settled_captured: false,
             head_in0,
             head_a: vec![0.0; head_w],
             head_b: vec![0.0; head_w],
@@ -275,12 +372,38 @@ impl WaveNet {
     /// Receptive field in samples: how far back the deepest dilated tap reaches.
     ///
     /// This is the model's warmup length and its processing latency. The first
-    /// `receptive_field()` output samples of a fresh (or freshly [`reset`](Self::reset))
-    /// model are a startup transient computed against zero-filled history, so they
-    /// reflect the streaming zero-init convention (matching NAM Core / NeuralAudio)
-    /// rather than a training-time forward pass that pre-pads the whole input.
+    /// `receptive_field()` output samples of a model straight out of
+    /// [`WaveNet::new`] or [`reset`](Self::reset) are a startup transient computed
+    /// against zero-filled history. [`WaveNet::prewarm`] removes it, and
+    /// [`Model::from_nam`](crate::Model::from_nam) does that for you.
     pub fn receptive_field(&self) -> usize {
         self.receptive_field
+    }
+
+    /// How many samples of silence [`WaveNet::prewarm`] pushes.
+    ///
+    /// This is NAM Core's prewarm length for a WaveNet: the sum of the layer-array
+    /// and post-stack-head receptive fields, seeded with `1`, or with the nested
+    /// `condition_dsp`'s own prewarm length when the model has one. It equals
+    /// [`WaveNet::receptive_field`] unless a `condition_dsp` settles in more or fewer
+    /// samples than its own receptive field: an LSTM needs longer, a Linear none.
+    pub fn prewarm_samples(&self) -> usize {
+        self.prewarm_samples
+    }
+
+    /// Settle the model against silence by pushing [`WaveNet::prewarm_samples`]
+    /// zeros through it, the nested `condition_dsp` included. See
+    /// [`Model::prewarm`](crate::Model::prewarm).
+    pub fn prewarm(&mut self) {
+        let mut silence = [0.0_f32; PREWARM_CHUNK];
+        let mut left = self.prewarm_samples;
+        while left > 0 {
+            let n = left.min(PREWARM_CHUNK);
+            // `process_buffer` runs in place, so the chunk has to be zeroed again.
+            silence[..n].fill(0.0);
+            self.process_buffer(&mut silence[..n]);
+            left -= n;
+        }
     }
 
     #[cfg(test)]
@@ -529,7 +652,12 @@ impl WaveNet {
         }
     }
 
-    /// Reset all internal state (ring buffers) to silence.
+    /// Reset all internal state to silence: the zero-filled history
+    /// [`WaveNet::new`] starts from.
+    ///
+    /// Like `new`, this does not prewarm, so follow it with [`WaveNet::prewarm`] if
+    /// the next samples should not be a startup transient. (On a [`crate::Model`],
+    /// [`Model::reset`](crate::Model::reset) restores the settled state directly.)
     pub fn reset(&mut self) {
         for a in &mut self.arrays {
             a.reset();
@@ -538,12 +666,58 @@ impl WaveNet {
             h.reset();
         }
         if let Some(c) = &mut self.condition_dsp {
-            c.reset();
+            c.reset_without_prewarm();
         }
+        self.clear_carry();
+    }
+
+    /// Zero the per-sample carry buffers. They are overwritten before they are read,
+    /// so this does not affect the output; it just leaves no stale audio behind.
+    fn clear_carry(&mut self) {
         self.head_a.fill(0.0);
         self.head_b.fill(0.0);
         self.sig_a.fill(0.0);
         self.sig_b.fill(0.0);
+    }
+
+    /// Remember the current state, the nested `condition_dsp`'s included, as the
+    /// settled state [`WaveNet::restore_settled`] returns to. Allocates; called once
+    /// by [`crate::Model`] at construction, after the prewarm.
+    pub(crate) fn capture_settled(&mut self) {
+        for a in &mut self.arrays {
+            a.capture_settled();
+        }
+        if let Some(h) = &mut self.post_stack_head {
+            h.capture_settled();
+        }
+        if let Some(c) = &mut self.condition_dsp {
+            c.capture_settled();
+        }
+        self.settled_captured = true;
+    }
+
+    /// Return to the state [`WaveNet::capture_settled`] saw. Copies only: no
+    /// allocation, no forward pass.
+    ///
+    /// If nothing was ever captured (a raw [`WaveNet::new`] wrapped in a
+    /// [`crate::Model`] by hand), it gets to the same state the long way instead:
+    /// clear, then prewarm. Still allocation-free.
+    pub(crate) fn restore_settled(&mut self) {
+        if !self.settled_captured {
+            self.reset();
+            self.prewarm();
+            return;
+        }
+        for a in &mut self.arrays {
+            a.restore_settled();
+        }
+        if let Some(h) = &mut self.post_stack_head {
+            h.restore_settled();
+        }
+        if let Some(c) = &mut self.condition_dsp {
+            c.restore_settled();
+        }
+        self.clear_carry();
     }
 }
 
@@ -583,25 +757,278 @@ fn check_unsupported_features(cfg: &WaveNetConfig) -> Result<(), Error> {
     Ok(())
 }
 
+/// Reject a config whose parts are not wired to anything, with
+/// [`Error::UnsupportedFeature`]. The weight count cannot catch these: it takes each
+/// width in the config at its word, so a file can carry exactly the weights its
+/// config asks for and still not fit together.
+///
+/// - **The input chain.** The first array reads the model's input (mono, by
+///   [`check_unsupported_features`]) and every later one reads the `channels` rows
+///   the array before it puts out, so each `input_size` has to say so. Otherwise the
+///   rechannel conv reads rows that are not there. NAMCore does not check this (its
+///   `LayerArray::Process` hands the mismatched matrices to Eigen), so no file it
+///   runs correctly is refused here. The matching check on `condition_size` is in
+///   [`WaveNet::new`], which knows the conditioning width.
+/// - **A FiLM on the head 1×1's output with no head 1×1.** NAMCore refuses the
+///   pairing ("Do not use post-head 1x1 FiLM if there is no head 1x1"). Here the
+///   FiLM's weights would be counted against a `head1x1.out_channels` that the
+///   inactive 1×1 never applies, and the layer would then size the FiLM differently.
+/// - **An array narrower or wider than the head output before it.** NAMCore requires
+///   each later array's `channels` to equal the previous array's `head_size`. The
+///   check that the head sums line up is in [`WaveNet::new`] and compares against
+///   the width the head accumulates at (the bottleneck, or the head 1×1's output),
+///   so with a bottleneck narrower than `channels` a file could pass that and still
+///   be one NAMCore refuses.
+/// - **A layer with no layer 1×1.** The bottleneck's output is then the residual as
+///   it stands, so NAMCore requires `bottleneck == channels`, and refuses a
+///   `layer1x1_post_film`, which would have nothing to condition. This crate used to
+///   load both and compute something NAMCore has no output to compare with.
+fn check_wiring(cfg: &WaveNetConfig) -> Result<(), Error> {
+    let mut fed = cfg.in_channels;
+    for (i, la) in cfg.layers.iter().enumerate() {
+        if la.head1x1_post_film.active && !la.head1x1.active {
+            return Err(Error::UnsupportedFeature(format!(
+                "layer-array {i} has a head1x1_post_film but no active head1x1"
+            )));
+        }
+        if !la.layer1x1.active {
+            if la.bottleneck != la.channels {
+                return Err(Error::UnsupportedFeature(format!(
+                    "layer-array {i} has no active layer1x1, so its bottleneck ({}) must \
+                     equal its channels ({})",
+                    la.bottleneck, la.channels
+                )));
+            }
+            if la.layer1x1_post_film.active {
+                return Err(Error::UnsupportedFeature(format!(
+                    "layer-array {i} has a layer1x1_post_film but no active layer1x1"
+                )));
+            }
+        }
+        if la.input_size != fed {
+            let source = match i {
+                0 => "the model's input channels".to_string(),
+                _ => format!("channels of layer-array {}", i - 1),
+            };
+            return Err(Error::UnsupportedFeature(format!(
+                "input_size of layer-array {i} ({}) != {source} ({fed})",
+                la.input_size
+            )));
+        }
+        if i > 0 {
+            let head_size = cfg.layers[i - 1].head_size;
+            if la.channels != head_size {
+                return Err(Error::UnsupportedFeature(format!(
+                    "channels of layer-array {i} ({}) != head_size of layer-array {} \
+                     ({head_size})",
+                    la.channels,
+                    i - 1
+                )));
+            }
+        }
+        fed = la.channels;
+    }
+    Ok(())
+}
+
+/// Refuse a WaveNet whose `condition_dsp` is at another sample rate, with
+/// [`Error::UnsupportedFeature`]. NAM Core refuses it as it parses the WaveNet's
+/// config ("Condition DSP expected sample rate (..) doesn't match WaveNet expected
+/// sample rate"). The nested model runs on the same audio as the WaveNet, so at
+/// another rate it is a different filter, and nothing downstream would say so.
+///
+/// The two must state the same rate, or neither may state one. NAM Core compares
+/// the two rates as they are, with unknown as a value of its own, so a rate stated
+/// on one side only is a mismatch. That is stricter than its rule for a container's
+/// submodel, where unknown matches anything. It also means the 48 kHz that
+/// [`NamModel::expected_sample_rate`] assumes cannot stand in for a rate the file
+/// leaves out: a `condition_dsp` that states 48 kHz under a WaveNet that states
+/// nothing is refused, as NAM Core refuses it.
+///
+/// The nested side is the rate that model presents
+/// ([`NamModel::resolved_sample_rate`]), which is the rate its file states for every
+/// architecture but a Sequential: one that states none presents its children's, and
+/// that is what NAM Core compares. (A Sequential is then refused as a
+/// `condition_dsp` whatever its rate, when it comes to be built. This check stays
+/// right for it all the same, and names a rate mismatch where there is one.)
+///
+/// Config arithmetic only, so it runs before the nested model is built. Each
+/// `condition_dsp` is held to the WaveNet directly above it, and a WaveNet that is a
+/// container's submodel to that container by the container's own check.
+fn check_condition_dsp_sample_rate(model: &NamModel, cfg: &WaveNetConfig) -> Result<(), Error> {
+    let Some(nested) = &cfg.condition_dsp else {
+        return Ok(());
+    };
+    let (rate, nested_rate) = (model.known_sample_rate(), nested.resolved_sample_rate());
+    if nested_rate != rate {
+        let in_words = |rate: Option<f64>| match rate {
+            Some(hz) => format!("{hz} Hz"),
+            None => "none stated".to_owned(),
+        };
+        return Err(Error::UnsupportedFeature(format!(
+            "condition_dsp has a different sample rate ({}) from its WaveNet ({})",
+            in_words(nested_rate),
+            in_words(rate)
+        )));
+    }
+    Ok(())
+}
+
+/// A convolution with taps to place, as its config describes it.
+struct TappedConv {
+    in_ch: usize,
+    out_ch: usize,
+    kernel: usize,
+    dilation: usize,
+}
+
+/// Every convolution in `cfg` that can reach back past the current sample: each
+/// layer's dilated conv, each array's (possibly multi-tap, possibly dilated) head
+/// rechannel, and the post-stack head's chain. These are the convs that keep input
+/// history, `in_ch` rows of it each; every other conv in a WaveNet is a 1x1. The
+/// nested `condition_dsp` is a model of its own and is not walked here.
+///
+/// Both size checks, [`receptive_field`] and [`history_floats`], read the config
+/// through this, so they cannot disagree about which convs there are.
+fn history_convs(cfg: &WaveNetConfig) -> impl Iterator<Item = TappedConv> + '_ {
+    let arrays = cfg.layers.iter().flat_map(|la| {
+        // As in `array_weight_count`: the dilated conv puts out both halves of a
+        // gate, and the head rechannel reads the head accumulator.
+        let mid = match la.gating_mode() {
+            GatingMode::None => la.bottleneck,
+            _ => la.bottleneck.saturating_mul(2),
+        };
+        let head_in = if la.head1x1.active {
+            la.head1x1.out_channels.unwrap_or(la.channels)
+        } else {
+            la.bottleneck
+        };
+        let layers = la.kernel_sizes.iter().zip(&la.dilations);
+        layers
+            .map(move |(&kernel, &dilation)| TappedConv {
+                in_ch: la.channels,
+                out_ch: mid,
+                kernel,
+                dilation,
+            })
+            .chain(std::iter::once(TappedConv {
+                in_ch: head_in,
+                out_ch: la.head_size,
+                kernel: la.head_kernel_size,
+                dilation: la.head_dilation,
+            }))
+    });
+    // The chain is `in_channels → channels → … → channels → out_channels`: every
+    // conv but the first reads `channels` rows, every one but the last writes them.
+    let head_in = cfg.layers.last().map_or(0, |la| la.head_size);
+    let head = cfg.post_stack_head.iter().flat_map(move |h| {
+        let last = h.kernel_sizes.len().saturating_sub(1);
+        let convs = h.kernel_sizes.iter().enumerate();
+        convs.map(move |(i, &kernel)| TappedConv {
+            in_ch: if i == 0 { head_in } else { h.channels },
+            out_ch: if i == last {
+                h.out_channels
+            } else {
+                h.channels
+            },
+            kernel,
+            dilation: 1,
+        })
+    });
+    arrays.chain(head)
+}
+
+/// [`history_geometry`] for a conv out of a config, as a `Result`: `(hist_len, stride)`.
+///
+/// A conv with no input or no output channels is refused here, whatever its kernel.
+/// It has no weights, so the weight count would leave its kernel size free (and the
+/// width on its other side, such as an array's `head_size`), while it still walks
+/// every tap for every sample and, with input channels, still keeps their history.
+/// With both widths at least 1 a conv has at least `kernel` weights, so the file's
+/// own length bounds the kernel.
+fn conv_history(conv: &TappedConv) -> Result<(usize, usize), Error> {
+    if conv.kernel == 0 {
+        return Err(Error::UnsupportedFeature(
+            "convolution kernel size must be >= 1".into(),
+        ));
+    }
+    if conv.in_ch == 0 || conv.out_ch == 0 {
+        return Err(Error::UnsupportedFeature(format!(
+            "convolution with no channels ({} in, {} out)",
+            conv.in_ch, conv.out_ch
+        )));
+    }
+    history_geometry(conv.kernel, conv.dilation).ok_or(Error::ConfigTooLarge)
+}
+
 /// Receptive field implied by `config`: per layer `(kernel_size - 1)·dilation`,
-/// plus `(head_kernel_size - 1)` per array for the (possibly multi-tap) head, plus
-/// `Σ(kernel - 1)` for the post-stack head. The accumulator starts at `base`, which
-/// is `1` for a plain model and the nested `condition_dsp`'s receptive field when one
-/// is present (NAMCore: prewarm = `condition_dsp->PrewarmSamples()` instead of 1).
-fn receptive_field(cfg: &WaveNetConfig, base: usize) -> usize {
+/// plus `(head_kernel_size - 1)·head_dilation` per array for the (possibly multi-tap,
+/// possibly dilated) head, plus `Σ(kernel - 1)` for the post-stack head. The
+/// accumulator starts at `base`, which is `1` for a plain model and the nested
+/// `condition_dsp`'s receptive field when one is present (NAMCore: prewarm =
+/// `condition_dsp->PrewarmSamples()` instead of 1).
+///
+/// [`Error::ConfigTooLarge`] if the sum overflows or passes [`MAX_RECEPTIVE_FIELD`].
+fn receptive_field(cfg: &WaveNetConfig, base: usize) -> Result<usize, Error> {
     let mut rf = base;
-    for la in &cfg.layers {
-        for (k, &d) in la.kernel_sizes.iter().zip(&la.dilations) {
-            rf += (k - 1) * d;
-        }
-        rf += la.head_kernel_size - 1;
+    for conv in history_convs(cfg) {
+        let (hist_len, _) = conv_history(&conv)?;
+        rf = rf.checked_add(hist_len).ok_or(Error::ConfigTooLarge)?;
     }
-    if let Some(head) = &cfg.post_stack_head {
-        for &k in &head.kernel_sizes {
-            rf += k - 1;
+    if rf > MAX_RECEPTIVE_FIELD {
+        return Err(Error::ConfigTooLarge);
+    }
+    Ok(rf)
+}
+
+/// How many `f32`s of convolution history building `model` allocates: for each conv
+/// that keeps history, its input channels times the storage [`history_geometry`]
+/// gives each of them, summed over the model, its nested `condition_dsp` and, for a
+/// container or a Sequential, every submodel or child (all of them are built). An
+/// LSTM keeps none. A Linear's is not counted: each tap of it is a weight in the
+/// file, so unlike a dilation it cannot ask for more than the file itself holds.
+///
+/// Config arithmetic only: nothing is built. [`Error::ConfigTooLarge`] on overflow.
+fn history_floats(model: &NamModel) -> Result<usize, Error> {
+    let add = |a: usize, b: usize| a.checked_add(b).ok_or(Error::ConfigTooLarge);
+    match &model.config {
+        ModelConfig::Lstm(_) | ModelConfig::Linear(_) => Ok(0),
+        ModelConfig::Slimmable(cfg) => cfg
+            .submodels
+            .iter()
+            .try_fold(0, |total, sm| add(total, history_floats(&sm.model)?)),
+        ModelConfig::Sequential(cfg) => cfg
+            .models
+            .iter()
+            .try_fold(0, |total, child| add(total, history_floats(child)?)),
+        ModelConfig::WaveNet(cfg) => {
+            let mut total = match &cfg.condition_dsp {
+                Some(nested) => history_floats(nested)?,
+                None => 0,
+            };
+            for conv in history_convs(cfg) {
+                let (_, stride) = conv_history(&conv)?;
+                let floats = conv
+                    .in_ch
+                    .checked_mul(stride)
+                    .ok_or(Error::ConfigTooLarge)?;
+                total = add(total, floats)?;
+            }
+            Ok(total)
         }
     }
-    rf
+}
+
+/// Refuse a `model` whose convolution history, over everything that building it
+/// builds, is more than [`MAX_HISTORY_FLOATS`]. Called before anything is allocated:
+/// by [`WaveNet::new`] for a WaveNet and what is nested in it, and by
+/// [`Model::from_nam`](crate::Model::from_nam) for a container or a Sequential, where
+/// the budget is shared between the submodels or the children.
+pub(crate) fn check_history_budget(model: &NamModel) -> Result<(), Error> {
+    if history_floats(model)? > MAX_HISTORY_FLOATS {
+        return Err(Error::ConfigTooLarge);
+    }
+    Ok(())
 }
 
 /// Number of weights one layer-array consumes from the flat blob, in exactly
@@ -902,6 +1329,7 @@ fn build_array(r: &mut Reader, la: &LayerArrayConfig) -> Result<LayerArray, Erro
         head_in,
         la.head_size,
         la.head_kernel_size,
+        la.head_dilation,
         rechannel_w,
         layers,
         head_w,
@@ -962,7 +1390,7 @@ mod tests {
             for (k, &d) in la.kernel_sizes.iter().zip(&la.dilations) {
                 want += (k - 1) * d;
             }
-            want += la.head_kernel_size - 1;
+            want += (la.head_kernel_size - 1) * la.head_dilation;
         }
         assert_eq!(WaveNet::new(&model).unwrap().receptive_field(), want);
     }
@@ -1243,9 +1671,9 @@ mod tests {
 
     #[test]
     fn receptive_field_sums_dilated_taps() {
-        // rf = 1 + Σ(k-1)·d + Σ(head_kernel_size-1) over all arrays. Here the head
-        // kernel is 1 so its term vanishes; mirrors the reference model: kernel 3,
-        // dilations [1,2] then [8].
+        // rf = 1 + Σ(k-1)·d + Σ(head_kernel_size-1)·head_dilation over all arrays. Here
+        // the head kernel is 1 so its term vanishes; mirrors the reference model:
+        // kernel 3, dilations [1,2] then [8].
         let cfg = WaveNetConfig {
             layers: vec![
                 mk_layer(serde_json::json!({
@@ -1265,11 +1693,32 @@ mod tests {
             condition_dsp: None,
         };
         // (3-1)*1 + (3-1)*2 + (3-1)*8 = 2 + 4 + 16 = 22, + 1 = 23.
-        assert_eq!(receptive_field(&cfg, 1), 23);
+        assert_eq!(receptive_field(&cfg, 1).unwrap(), 23);
 
         // TINY (kernel 1, dilation 1) reaches back over no past samples: rf = 1.
         let model = NamModel::from_json_str(TINY).unwrap();
         assert_eq!(WaveNet::new(&model).unwrap().receptive_field(), 1);
+    }
+
+    /// The two nested-head arrays of NAM Core's `test_layer_head_config.cpp`
+    /// (v0.6.0): a 3-tap head over one kernel-1 layer. NAM Core asserts that the array
+    /// reaches back 2 samples with `head_dilation` absent and 6 with
+    /// `head_dilation: 3`. The receptive field here counts the current sample as well.
+    #[test]
+    fn receptive_field_counts_the_head_dilation() {
+        let rf = |head: serde_json::Value| {
+            let model = wavenet_model(vec![mk_layer(serde_json::json!({
+                "input_size": 1, "condition_size": 1, "head": head, "channels": 2,
+                "kernel_size": 1, "dilations": [1], "activation": "ReLU"
+            }))]);
+            receptive_field(wavenet_cfg(&model), 1).unwrap()
+        };
+        let undilated = serde_json::json!({"out_channels": 1, "kernel_size": 3, "bias": true});
+        let dilated = serde_json::json!({
+            "out_channels": 1, "kernel_size": 3, "head_dilation": 3, "bias": true
+        });
+        assert_eq!(rf(undilated), 1 + 2);
+        assert_eq!(rf(dilated), 1 + 6);
     }
 
     #[test]
@@ -1302,9 +1751,12 @@ mod tests {
 
     /// A structurally valid config whose dimensions overflow `usize` must return
     /// `ConfigTooLarge`, not panic (debug) or wrap to a wrong count (release).
+    ///
+    /// The planted `2^32 - 1` still parses into a 32-bit `usize`, so the test holds
+    /// on every target: the weight count overflows on 32-bit and 64-bit alike.
     #[test]
     fn absurd_dimensions_error_instead_of_overflowing() {
-        let json = TINY.replace("\"channels\": 1", "\"channels\": 4294967296");
+        let json = TINY.replace("\"channels\": 1", "\"channels\": 4294967295");
         let model = NamModel::from_json_str(&json).unwrap();
         assert!(matches!(WaveNet::new(&model), Err(Error::ConfigTooLarge)));
     }
@@ -1715,5 +2167,387 @@ mod tests {
             WaveNet::new(&model2).is_ok(),
             "inactive layer1x1 must build now"
         );
+    }
+
+    // ---- Size ceilings: `MAX_RECEPTIVE_FIELD` and `MAX_HISTORY_FLOATS` ----
+    //
+    // The crafted files of issue #72 (dilations of 2^40 and up) are in
+    // `tests/crafted_files.rs`. These pin where the ceilings sit.
+
+    fn parse(file: serde_json::Value) -> NamModel {
+        NamModel::from_json_str(&file.to_string()).unwrap()
+    }
+
+    fn wavenet_cfg(model: &NamModel) -> &WaveNetConfig {
+        match &model.config {
+            ModelConfig::WaveNet(cfg) => cfg,
+            _ => unreachable!(),
+        }
+    }
+
+    /// A complete one-layer, one-channel WaveNet file whose conv has two taps,
+    /// `dilation` apart. Its receptive field is `1 + dilation`, and its history is one
+    /// row of `2 * dilation` columns (given `dilation >= MAX_BLOCK`). Nine weights:
+    /// rechannel 1, conv 2 + 1, mixin 1, 1x1 1 + 1, head 1, head_scale 1.
+    fn two_taps(dilation: usize) -> serde_json::Value {
+        serde_json::json!({
+            "version": "0.5.4", "architecture": "WaveNet",
+            "config": {
+                "layers": [{
+                    "input_size": 1, "condition_size": 1, "channels": 1, "head_size": 1,
+                    "kernel_size": 2, "dilations": [dilation], "activation": "ReLU",
+                    "gated": false, "head_bias": false
+                }],
+                "head": null, "head_scale": 1.0
+            },
+            "weights": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        })
+    }
+
+    #[test]
+    fn receptive_field_ceiling_is_inclusive() {
+        let at = parse(two_taps(MAX_RECEPTIVE_FIELD - 1));
+        let wn = WaveNet::new(&at).expect("a receptive field at the ceiling builds");
+        assert_eq!(wn.receptive_field(), MAX_RECEPTIVE_FIELD);
+        assert_eq!(wn.prewarm_samples(), MAX_RECEPTIVE_FIELD);
+
+        let past = parse(two_taps(MAX_RECEPTIVE_FIELD));
+        assert!(matches!(WaveNet::new(&past), Err(Error::ConfigTooLarge)));
+    }
+
+    /// `head_dilation` is as free of the weight count as a layer's dilation is, and
+    /// both size checks count it: a head of two taps `head_dilation` apart has a
+    /// receptive field of `1 + head_dilation` and one row of `2 * head_dilation`
+    /// columns of history (given `head_dilation >= MAX_BLOCK`), exactly as
+    /// [`two_taps`] has for a layer.
+    #[test]
+    fn the_size_ceilings_count_a_dilated_head() {
+        // Nine weights: rechannel 1, conv 1 + 1, mixin 1, 1x1 1 + 1, head 2, head_scale 1.
+        let dilated_head = |head_dilation: usize| {
+            parse(serde_json::json!({
+                "version": "0.7.0", "architecture": "WaveNet",
+                "config": {
+                    "layers": [{
+                        "input_size": 1, "condition_size": 1, "channels": 1,
+                        "kernel_size": 1, "dilations": [1], "activation": "ReLU",
+                        "head": {
+                            "out_channels": 1, "kernel_size": 2,
+                            "head_dilation": head_dilation, "bias": false
+                        }
+                    }],
+                    "head": null, "head_scale": 1.0
+                },
+                "weights": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            }))
+        };
+
+        let at = dilated_head(MAX_RECEPTIVE_FIELD - 1);
+        assert_eq!(history_floats(&at).unwrap(), 2 * (MAX_RECEPTIVE_FIELD - 1));
+        let wn = WaveNet::new(&at).expect("a receptive field at the ceiling builds");
+        assert_eq!(wn.receptive_field(), MAX_RECEPTIVE_FIELD);
+        assert_eq!(wn.prewarm_samples(), MAX_RECEPTIVE_FIELD);
+
+        let past = dilated_head(MAX_RECEPTIVE_FIELD);
+        assert!(matches!(WaveNet::new(&past), Err(Error::ConfigTooLarge)));
+    }
+
+    /// The worst case the ceiling lets through still loads the ordinary way: the
+    /// history is allocated, the prewarm runs over all of it, and the model works.
+    #[test]
+    fn a_model_at_the_receptive_field_ceiling_loads_prewarmed() {
+        let at = parse(two_taps(MAX_RECEPTIVE_FIELD - 1));
+        let mut model = crate::Model::from_nam(&at).expect("loads");
+        assert_eq!(model.prewarm_samples(), MAX_RECEPTIVE_FIELD);
+        let mut buf = [0.5_f32; 64];
+        model.process_buffer(&mut buf);
+        assert!(buf.iter().all(|y| y.is_finite()));
+    }
+
+    #[test]
+    fn receptive_field_ceiling_counts_the_condition_dsp() {
+        // The nested model alone is well inside the ceiling, and so is the outer one.
+        // The outer model's receptive field starts from the nested one's, and it is
+        // that sum the ceiling is held to.
+        let half = MAX_RECEPTIVE_FIELD / 2;
+        let with_nested = |dilation: usize| {
+            let mut outer = two_taps(dilation);
+            outer["config"]["condition_dsp"] = two_taps(half); // rf = half + 1
+            parse(outer)
+        };
+
+        let wn = WaveNet::new(&with_nested(half - 1)).expect("the sum is at the ceiling");
+        assert_eq!(wn.receptive_field(), MAX_RECEPTIVE_FIELD);
+
+        assert!(matches!(
+            WaveNet::new(&with_nested(half)),
+            Err(Error::ConfigTooLarge)
+        ));
+    }
+
+    #[test]
+    fn the_ceiling_is_on_the_prewarm_length_so_an_lstm_condition_dsp_counts() {
+        // An LSTM has no receptive field, but it prewarms for half a second: 24,000
+        // samples at 48 kHz. The outer WaveNet's prewarm starts from there.
+        let with_lstm = |dilation: usize| {
+            let mut outer = two_taps(dilation);
+            // The two state the same rate, or the file is refused for that.
+            outer["sample_rate"] = serde_json::json!(48000);
+            outer["config"]["condition_dsp"] = serde_json::json!({
+                "version": "0.5.4", "architecture": "LSTM", "sample_rate": 48000,
+                "config": {"input_size": 1, "hidden_size": 1, "num_layers": 1},
+                "weights": vec![0.0; 16]
+            });
+            parse(outer)
+        };
+        let fits = MAX_RECEPTIVE_FIELD - 24_000;
+
+        let wn = WaveNet::new(&with_lstm(fits)).expect("the prewarm is at the ceiling");
+        assert_eq!(wn.prewarm_samples(), MAX_RECEPTIVE_FIELD);
+        assert_eq!(wn.receptive_field(), fits);
+
+        // One more sample of reach is refused, with the receptive field still 24,000
+        // short of the ceiling. The same WaveNet without the LSTM loads.
+        assert!(matches!(
+            WaveNet::new(&with_lstm(fits + 1)),
+            Err(Error::ConfigTooLarge)
+        ));
+        assert!(WaveNet::new(&parse(two_taps(fits + 1))).is_ok());
+    }
+
+    /// What `ConfigTooLarge` promises is that the model that is too large is never
+    /// built, not that nothing is. A model that is too large on its own allocates
+    /// nothing. One that is too large only together with what comes before it (the
+    /// `condition_dsp` it starts from, or an earlier submodel of its container) is
+    /// found out after that part was built, and that part is within the ceilings.
+    #[test]
+    fn the_model_that_is_too_large_is_never_built() {
+        let half = MAX_RECEPTIVE_FIELD / 2;
+        // The convs are built on this thread, so the count is this load's alone.
+        let history_allocated_before_refusing = |model: &NamModel| {
+            conv::HISTORY_ALLOCATED.with(|total| total.set(0));
+            assert!(matches!(
+                crate::Model::from_nam(model),
+                Err(Error::ConfigTooLarge)
+            ));
+            conv::HISTORY_ALLOCATED.with(|total| total.get())
+        };
+        // `two_taps(half)` keeps one row of `2 * half` columns.
+        let one_model = 2 * half;
+        assert!(one_model <= MAX_HISTORY_FLOATS);
+
+        let alone = parse(two_taps(MAX_RECEPTIVE_FIELD));
+        assert_eq!(history_allocated_before_refusing(&alone), 0);
+
+        // Inside the ceiling apart, past it together: the nested model is built, the
+        // outer one is not.
+        let mut chained = two_taps(half);
+        chained["config"]["condition_dsp"] = two_taps(half);
+        assert_eq!(
+            history_allocated_before_refusing(&parse(chained)),
+            one_model
+        );
+
+        // A container whose second submodel is too large: the first is built.
+        let container = serde_json::json!({
+            "version": "0.7.0", "architecture": "SlimmableContainer",
+            "config": {"submodels": [
+                {"max_value": 0.5, "model": two_taps(half)},
+                {"max_value": 1.0, "model": two_taps(MAX_RECEPTIVE_FIELD)}
+            ]},
+            "weights": []
+        });
+        assert_eq!(
+            history_allocated_before_refusing(&parse(container)),
+            one_model
+        );
+
+        // The history budget is different: it is one sum over the whole file, taken
+        // before any of it is built. Each submodel here is fine on its own.
+        let longest = MAX_RECEPTIVE_FIELD - 1; // one row of `2 * longest` columns
+        let too_many = MAX_HISTORY_FLOATS / (2 * longest) + 1;
+        let submodels: Vec<_> = (0..too_many)
+            .map(|i| serde_json::json!({"max_value": 1.0 + i as f64, "model": two_taps(longest)}))
+            .collect();
+        let over_budget = serde_json::json!({
+            "version": "0.7.0", "architecture": "SlimmableContainer",
+            "config": {"submodels": submodels},
+            "weights": []
+        });
+        assert_eq!(history_allocated_before_refusing(&parse(over_budget)), 0);
+    }
+
+    /// NAM Core runs `wavenet_a2_feature_test.nam`. This crate refuses it, because its
+    /// nested `condition_dsp` mixes gating modes within an array, and that is found
+    /// before the nested model's wiring is looked at. The wiring and width checks
+    /// must not be a second reason to refuse it: they may only turn away what NAM
+    /// Core cannot run either. So run them here, on both models, by hand.
+    #[test]
+    fn the_wiring_checks_pass_the_namcore_feature_test_model() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wavenet_a2_feature_test.nam");
+        let json = std::fs::read_to_string(path).expect("read fixture");
+        let outer = NamModel::from_json_str(&json).expect("parse fixture");
+        let nested = wavenet_cfg(&outer)
+            .condition_dsp
+            .as_deref()
+            .expect("it has a condition_dsp");
+        assert!(matches!(
+            check_unsupported_features(wavenet_cfg(nested)),
+            Err(Error::UnsupportedFeature(why)) if why.contains("gating")
+        ));
+
+        for model in [&outer, nested] {
+            let cfg = wavenet_cfg(model);
+            check_wiring(cfg).expect("the arrays are wired up");
+            check_history_budget(model).expect("no conv is without channels");
+            receptive_field(cfg, 1).expect("the receptive field is small");
+        }
+        // The conditioning widths: the nested model has no `condition_dsp` of its
+        // own, and the outer one is conditioned on the nested model's 8 head rows.
+        let widths = |model: &NamModel| -> Vec<usize> {
+            let layers = &wavenet_cfg(model).layers;
+            layers.iter().map(|la| la.condition_size).collect()
+        };
+        assert!(widths(nested).iter().all(|&c| c == 1));
+        let nested_out = wavenet_cfg(nested).layers.last().unwrap().head_size;
+        assert_eq!(nested_out, 8);
+        assert!(widths(&outer).iter().all(|&c| c == nested_out));
+    }
+
+    #[test]
+    fn history_floats_counts_every_conv_that_keeps_history() {
+        // One array of 3 channels with a 5-tap, 2-channel head, then a post-stack
+        // head of two convs. A history shorter than a block gets a block of headroom
+        // (`hist_len + 1024` columns); a longer one gets its own length again.
+        let file = serde_json::json!({
+            "version": "0.7.0", "architecture": "WaveNet",
+            "config": {
+                "layers": [{
+                    "input_size": 1, "condition_size": 1, "channels": 3,
+                    "kernel_size": 3, "dilations": [1, 600], "activation": "ReLU",
+                    "head": {"out_channels": 2, "kernel_size": 5, "bias": false}
+                }],
+                "head": {
+                    "channels": 4, "out_channels": 1,
+                    "kernel_sizes": [16, 3], "activation": "ReLU"
+                },
+                "head_scale": 1.0
+            },
+            "weights": []
+        });
+        let layers = 3 * (2 + 1024) + 3 * (1200 + 1200); // 3 channels in, each
+        let array_head = 3 * (4 + 1024); // reads the 3-wide head accumulator
+        let post_stack = 2 * (15 + 1024) + 4 * (2 + 1024); // 2 in, then 4 in
+        let one = layers + array_head + post_stack;
+        let model = parse(file.clone());
+        assert_eq!(history_floats(&model).unwrap(), one);
+        // The same convs, one row each, are the receptive field.
+        assert_eq!(
+            receptive_field(wavenet_cfg(&model), 1).unwrap(),
+            1 + 2 + 1200 + 4 + 15 + 2
+        );
+
+        // A nested condition_dsp is counted with the model that owns it.
+        let mut outer = file.clone();
+        outer["config"]["condition_dsp"] = file.clone();
+        assert_eq!(history_floats(&parse(outer)).unwrap(), 2 * one);
+
+        // Every submodel of a container is built, so every one is counted. An LSTM
+        // keeps no convolution history.
+        let lstm = serde_json::json!({
+            "version": "0.5.4", "architecture": "LSTM",
+            "config": {"input_size": 1, "hidden_size": 1, "num_layers": 1},
+            "weights": []
+        });
+        let container = serde_json::json!({
+            "version": "0.7.0", "architecture": "SlimmableContainer",
+            "config": {"submodels": [
+                {"max_value": 0.25, "model": lstm},
+                {"max_value": 0.5, "model": file.clone()},
+                {"max_value": 0.75, "model": file.clone()},
+                {"max_value": 1.0, "model": file}
+            ]},
+            "weights": []
+        });
+        assert_eq!(history_floats(&parse(container)).unwrap(), 3 * one);
+    }
+
+    /// The check is only worth anything if it counts what is really allocated. So:
+    /// for every committed fixture, the history the check predicts from the config
+    /// is the history the convs then allocate, to the value. A conv that keeps
+    /// history but is missing from `history_convs` fails this as soon as a fixture
+    /// uses it.
+    #[test]
+    fn history_floats_is_what_building_allocates() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(dir).expect("read tests/fixtures") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("nam") {
+                continue;
+            }
+            let json = std::fs::read_to_string(&path).expect("read fixture");
+            let model = NamModel::from_json_str(&json).expect("parse fixture");
+            let predicted = history_floats(&model).expect("no fixture overflows");
+
+            // The convs are built on this thread, so the count is this model's alone.
+            conv::HISTORY_ALLOCATED.with(|total| total.set(0));
+            if crate::Model::from_nam(&model).is_err() {
+                continue; // `wavenet_a2_feature_test.nam` is rejected, by design.
+            }
+            let allocated = conv::HISTORY_ALLOCATED.with(|total| total.get());
+            assert_eq!(predicted, allocated, "{}", path.display());
+            checked += 1;
+        }
+        assert!(checked >= 20, "only {checked} fixtures checked");
+    }
+
+    #[test]
+    fn history_budget_bounds_width_as_well_as_reach() {
+        // 64 channels of a two-tap conv keep `64 * 2 * dilation` values. The receptive
+        // field, `1 + dilation`, stays at half its ceiling: only the width is large.
+        let wide = |dilation: usize| {
+            wavenet_model(vec![mk_layer(serde_json::json!({
+                "input_size": 1, "condition_size": 1, "channels": 64, "head_size": 1,
+                "kernel_size": 2, "dilations": [dilation], "activation": "ReLU",
+                "gated": false, "head_bias": false
+            }))])
+        };
+        let fits = MAX_HISTORY_FLOATS / (64 * 2);
+
+        // Not built: it would be the whole 256 MiB.
+        assert_eq!(history_floats(&wide(fits)).unwrap(), MAX_HISTORY_FLOATS);
+        assert!(check_history_budget(&wide(fits)).is_ok());
+
+        let over = wide(fits + 1);
+        assert!(receptive_field(wavenet_cfg(&over), 1).is_ok());
+        assert!(matches!(WaveNet::new(&over), Err(Error::ConfigTooLarge)));
+    }
+
+    #[test]
+    fn a_container_shares_one_history_budget() {
+        // Submodels with the longest receptive field a model may have, one channel
+        // each. Any one of them is far inside the budget; enough of them are not.
+        let longest = MAX_RECEPTIVE_FIELD - 1;
+        let container = |n: usize| {
+            let submodels: Vec<_> = (0..n)
+                .map(|i| serde_json::json!({"max_value": 1.0 + i as f64, "model": two_taps(longest)}))
+                .collect();
+            parse(serde_json::json!({
+                "version": "0.7.0", "architecture": "SlimmableContainer",
+                "config": {"submodels": submodels},
+                "weights": []
+            }))
+        };
+        let fit = MAX_HISTORY_FLOATS / (2 * longest);
+        assert!(fit > 1);
+
+        // Not built: it would allocate the whole budget and prewarm every submodel.
+        assert!(check_history_budget(&container(fit)).is_ok());
+
+        assert!(matches!(
+            crate::Model::from_nam(&container(fit + 1)),
+            Err(Error::ConfigTooLarge)
+        ));
     }
 }

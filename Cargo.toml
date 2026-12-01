@@ -1,8 +1,8 @@
 [package]
 name = "nam-rs"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
-rust-version = "1.71"
+rust-version = "1.77"
 license = "MIT"
 description = "Pure-Rust, real-time-safe inference for Neural Amp Modeler (NAM) .nam models"
 repository = "https://github.com/OpenSauce/nam-rs"
@@ -11,7 +11,8 @@ keywords = ["audio", "dsp", "neural-amp-modeler", "nam", "wavenet"]
 categories = ["multimedia::audio"]
 # Keep the published crate lean: tests/ carries multi-MB parity fixtures and the
 # vendored NeuralAmpModelerCore oracle (~29 MB), which downstream users never build.
-exclude = ["tests/", ".github/", ".gitmodules"]
+# The NAM Core benchmark's example includes tests/common, so it cannot ship either.
+exclude = ["tests/", ".github/", ".gitmodules", "examples/bench_compare.rs"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -23,7 +24,7 @@ thiserror = "2"
 # Used by tests/rt_safety.rs to prove the hot path performs no heap allocations.
 assert_no_alloc = "1.1"
 # Used by benches/process_buffer.rs for CPU-per-sample measurement.
-criterion = "0.5"
+criterion = "0.8"
 
 [[bench]]
 name = "process_buffer"

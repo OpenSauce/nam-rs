@@ -48,9 +48,13 @@ These are real exported WaveNet models redistributed from NeuralAmpModelerCore
         from NeuralAmpModelerCore example_models (v0.5.2 — standalone A2 WaveNet)
     tests/fixtures/slimmable_container.nam
         from NeuralAmpModelerCore example_models (v0.5.2 — A2 SlimmableContainer)
-    tests/fixtures/wavenet_a2_max.nam
-        from NeuralAmpModelerCore example_models (v0.5.2 — synthetic A2
-        feature-coverage model; used as a clean-rejection negative test)
+    tests/fixtures/wavenet_a2_feature_test.nam
+        from NeuralAmpModelerCore example_models (v0.6.0 — synthetic A2
+        feature-coverage model, wavenet_a2_max.nam before v0.6.0; used as a
+        clean-rejection negative test)
+    tests/fixtures/namcore_a2.nam
+        from NeuralAmpModelerCore/example_models/A2.nam (v0.6.0 — A2
+        SlimmableContainer of two WaveNets)
     tests/fixtures/wavenet_condition_dsp.nam
         from NeuralAmpModelerCore example_models (v0.5.2 — A2 condition_dsp model,
         condition_size == 3)

@@ -3,28 +3,42 @@
 //! `W` is the combined `(4H) × (input_size + H)` matrix in NAM `export_weights`
 //! order, row-major, gate order **i, f, g, o** (PyTorch). The exporter pre-sums
 //! `bias_ih + bias_hh`, so there is a single bias vector of length `4H`.
+//!
+//! Gates and state are padded to a multiple of [`LANES`]: the padding has zero
+//! weights and its state never feeds into the real units, so loops run in whole
+//! vectors and the output is unchanged.
 
-#[inline]
-fn sigmoid(z: f32) -> f32 {
-    1.0 / (1.0 + (-z).exp())
-}
+use crate::wavenet::{sigmoid, tanh};
+
+/// One AVX2 register of `f32`.
+const LANES: usize = 8;
+/// Gates per register-held block of the matrix product.
+const TILE: usize = 32;
+// Padded gates split into whole tiles.
+const _: () = assert!((4 * LANES) % TILE == 0);
 
 #[derive(Debug)]
 pub(crate) struct LstmCell {
     hidden_size: usize,
+    /// `hidden_size` rounded up to a multiple of [`LANES`].
+    padded: usize,
     input_size: usize,
-    /// (4H) × (input_size + H), row-major.
-    w: Vec<f32>,
-    /// 4H.
+    /// `W` transposed and padded: one contiguous row per input column.
+    wt: Vec<f32>,
+    /// 4 × padded.
     b: Vec<f32>,
-    /// Exported initial hidden/cell (length H each); `reset()` restores to these.
+    /// Exported initial h/c, zero-padded; `reset()` restores them.
     h0: Vec<f32>,
     c0: Vec<f32>,
+    /// Hidden/cell once settled against silence, taken by `capture_settled()`;
+    /// `restore_settled()` returns to these. Empty until captured.
+    h_settled: Vec<f32>,
+    c_settled: Vec<f32>,
     // --- mutable state + scratch (pre-allocated) ---
-    h: Vec<f32>,     // H
-    c: Vec<f32>,     // H
+    h: Vec<f32>,     // padded
+    c: Vec<f32>,     // padded
     xh: Vec<f32>,    // input_size + H
-    gates: Vec<f32>, // 4H
+    gates: Vec<f32>, // 4 × padded
 }
 
 impl LstmCell {
@@ -40,57 +54,115 @@ impl LstmCell {
         debug_assert_eq!(b.len(), 4 * hidden_size);
         debug_assert_eq!(h0.len(), hidden_size);
         debug_assert_eq!(c0.len(), hidden_size);
+        let row = input_size + hidden_size;
+        let padded = hidden_size.next_multiple_of(LANES);
+        // Unit j of gate block q (i, f, g, o) goes to q * padded + j.
+        let slot = |g: usize| (g / hidden_size) * padded + g % hidden_size;
+        let mut wt = vec![0.0; row * 4 * padded];
+        let mut b_padded = vec![0.0; 4 * padded];
+        for g in 0..4 * hidden_size {
+            for k in 0..row {
+                wt[k * 4 * padded + slot(g)] = w[g * row + k];
+            }
+            b_padded[slot(g)] = b[g];
+        }
+        let pad = |v: Vec<f32>| {
+            let mut p = vec![0.0; padded];
+            p[..hidden_size].copy_from_slice(&v);
+            p
+        };
+        let (h0, c0) = (pad(h0), pad(c0));
         Self {
             hidden_size,
+            padded,
             input_size,
-            w,
-            b,
+            wt,
+            b: b_padded,
             h: h0.clone(),
             c: c0.clone(),
             h0,
             c0,
-            xh: vec![0.0; input_size + hidden_size],
-            gates: vec![0.0; 4 * hidden_size],
+            h_settled: Vec::new(),
+            c_settled: Vec::new(),
+            xh: vec![0.0; row],
+            gates: vec![0.0; 4 * padded],
         }
     }
 
     /// Advance one timestep with input `x` (length `input_size`); returns the new
-    /// hidden state `h` (length `hidden_size`). Allocation-free.
+    /// hidden state `h` (length `hidden_size`). Allocation-free; inlined into the
+    /// AVX2 build.
+    #[inline(always)]
     pub(crate) fn process(&mut self, x: &[f32]) -> &[f32] {
-        let h = self.hidden_size;
-        let row = self.input_size + h;
+        let real = self.hidden_size;
+        let h = self.padded;
+        let row = self.input_size + real;
 
-        // xh = [x ; h_prev]
+        // xh = [x; h], real units only
         self.xh[..self.input_size].copy_from_slice(x);
-        self.xh[self.input_size..].copy_from_slice(&self.h);
+        self.xh[self.input_size..].copy_from_slice(&self.h[..real]);
 
-        // gates = W · xh + b
-        for g in 0..4 * h {
-            let base = g * row;
-            let mut acc = self.b[g];
-            for k in 0..row {
-                acc += self.w[base + k] * self.xh[k];
+        // gates = W · xh + b, TILE gates in registers at a time; same order per gate.
+        let gates = &mut self.gates[..4 * h];
+        let xh = &self.xh[..row];
+        for (t, out) in gates.chunks_exact_mut(TILE).enumerate() {
+            let mut acc = [0.0f32; TILE];
+            acc.copy_from_slice(&self.b[t * TILE..(t + 1) * TILE]);
+            for (k, &x) in xh.iter().enumerate() {
+                let col = &self.wt[k * 4 * h + t * TILE..k * 4 * h + (t + 1) * TILE];
+                for (a, &w) in acc.iter_mut().zip(col) {
+                    *a += w * x;
+                }
             }
-            self.gates[g] = acc;
+            out.copy_from_slice(&acc);
         }
 
-        // cell update, gate order i,f,g,o
-        for j in 0..h {
-            let i = sigmoid(self.gates[j]);
-            let f = sigmoid(self.gates[h + j]);
-            let g_ = self.gates[2 * h + j].tanh();
-            let o = sigmoid(self.gates[3 * h + j]);
-            let c = f * self.c[j] + i * g_;
-            self.c[j] = c;
-            self.h[j] = o * c.tanh();
+        // Gate order i, f, g, o; activations over whole slices, so they vectorize.
+        for v in &mut gates[..2 * h] {
+            *v = sigmoid(*v);
         }
-        &self.h
+        for v in &mut gates[2 * h..3 * h] {
+            *v = tanh(*v);
+        }
+        for v in &mut gates[3 * h..] {
+            *v = sigmoid(*v);
+        }
+        let (ifg, o) = gates.split_at(3 * h);
+        let (i_f, g_) = ifg.split_at(2 * h);
+        let (i, f) = i_f.split_at(h);
+        let c = &mut self.c[..h];
+        for j in 0..h {
+            c[j] = f[j] * c[j] + i[j] * g_[j];
+        }
+        let hs = &mut self.h[..h];
+        for j in 0..h {
+            hs[j] = o[j] * tanh(c[j]);
+        }
+        &self.h[..real]
     }
 
     /// Restore `h`/`c` to the exported initial state.
     pub(crate) fn reset(&mut self) {
         self.h.copy_from_slice(&self.h0);
         self.c.copy_from_slice(&self.c0);
+    }
+
+    /// Remember the current `h`/`c` as the settled state. Allocates, so it belongs
+    /// to model construction.
+    pub(crate) fn capture_settled(&mut self) {
+        self.h_settled.clone_from(&self.h);
+        self.c_settled.clone_from(&self.c);
+    }
+
+    /// Restore `h`/`c` to what `capture_settled()` saw. Allocation-free.
+    pub(crate) fn restore_settled(&mut self) {
+        debug_assert_eq!(
+            self.h_settled.len(),
+            self.h.len(),
+            "settled state not captured"
+        );
+        self.h.copy_from_slice(&self.h_settled);
+        self.c.copy_from_slice(&self.c_settled);
     }
 
     pub(crate) fn hidden_size(&self) -> usize {
@@ -121,6 +193,67 @@ mod tests {
         // (hand arithmetic; 1e-3 tol — the 1e-5 gate is the parity test vs canonical NAM)
         let h = cell.process(&[0.5]);
         assert!((h[0] - 0.2208).abs() < 1e-3, "got {}", h[0]);
+    }
+
+    /// The unpadded cell, step by step: the reference for the padded one.
+    fn unpadded_step(
+        w: &[f32],
+        b: &[f32],
+        input: usize,
+        hidden: usize,
+        x: &[f32],
+        h: &mut [f32],
+        c: &mut [f32],
+    ) {
+        let row = input + hidden;
+        let xh: Vec<f32> = x.iter().chain(h.iter()).copied().collect();
+        let gate = |g: usize| {
+            let mut s = b[g];
+            for (k, &v) in xh.iter().enumerate() {
+                s += w[g * row + k] * v;
+            }
+            s
+        };
+        for j in 0..hidden {
+            let (i, f) = (sigmoid(gate(j)), sigmoid(gate(hidden + j)));
+            let (g, o) = (tanh(gate(2 * hidden + j)), sigmoid(gate(3 * hidden + j)));
+            c[j] = f * c[j] + i * g;
+            h[j] = o * tanh(c[j]);
+        }
+    }
+
+    /// Widths on, off and just past a multiple of `LANES`, as first and later layers.
+    #[test]
+    fn padding_does_not_change_the_bits() {
+        for (input, hidden) in [(1, 18), (18, 18), (1, 16), (1, 3), (5, 9)] {
+            let row = input + hidden;
+            let w: Vec<f32> = (0..4 * hidden * row)
+                .map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.05)
+                .collect();
+            let b: Vec<f32> = (0..4 * hidden)
+                .map(|i| (i % 7) as f32 * 0.1 - 0.3)
+                .collect();
+            let h0: Vec<f32> = (0..hidden).map(|j| j as f32 * 0.01).collect();
+            let c0: Vec<f32> = (0..hidden).map(|j| -(j as f32) * 0.02).collect();
+            let mut cell =
+                LstmCell::new(input, hidden, w.clone(), b.clone(), h0.clone(), c0.clone());
+            let (mut h, mut c) = (h0, c0);
+            for t in 0..200 {
+                let x: Vec<f32> = (0..input)
+                    .map(|i| 0.8 * ((t * input + i) as f32 * 0.013).sin())
+                    .collect();
+                unpadded_step(&w, &b, input, hidden, &x, &mut h, &mut c);
+                let got = cell.process(&x);
+                assert_eq!(got.len(), hidden);
+                for (j, (a, b)) in got.iter().zip(&h).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "in {input} H {hidden} t {t} unit {j}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

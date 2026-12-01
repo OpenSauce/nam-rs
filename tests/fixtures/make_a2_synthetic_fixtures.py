@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Generate synthetic A2 WaveNet parity fixtures, oracled by NAMCore v0.5.3.
+"""Generate synthetic A2 WaveNet parity fixtures, oracled by the pinned NAMCore oracle.
 
 One small standalone WaveNet per exotic A2 path (grouped conv, FiLM, GATED,
-BLENDED, head1x1, bottleneck<channels). For each case we author a `.nam` with
+BLENDED, head1x1, bottleneck<channels, layer1x1_post_film under NONE and GATED,
+head_dilation). For each case we author a `.nam` with
 deterministic small weights whose count matches the Rust `array_weight_count`
 formula exactly, generate a deterministic input, run it through the NAMCore oracle
 binary, and commit `<name>.nam` + `input_<name>.json` + `expected_<name>.json`.
@@ -189,6 +190,44 @@ def main():
         "gating_mode": ["none", "none"],
         "layer1x1": {"active": True, "groups": 1},
         "head": head,
+    }
+
+    # layer1x1_film_none / layer1x1_film_gated: `layer1x1_post_film` active outside
+    # BLENDED. NAMCore <= v0.5.4 dropped that FiLM under NONE and GATED; v0.6.0 applies
+    # it under every gating mode, as the trainer always did. These two need a v0.6.0+
+    # oracle. (BLENDED + layer1x1_post_film is the `blended` case above.) The generated
+    # weights make the FiLM scale ~0.15*c + b, far from an identity.
+    cases["layer1x1_film_none"] = {
+        "input_size": 1, "condition_size": 1, "channels": 4, "bottleneck": 4,
+        "dilations": [1, 2], "kernel_sizes": [3, 3],
+        "activation": [{"type": "Tanh"}, {"type": "Tanh"}],
+        "gating_mode": ["none", "none"],
+        "layer1x1": {"active": True, "groups": 1},
+        "layer1x1_post_film": {"active": True, "shift": False, "groups": 1},
+        "head": head,
+    }
+    cases["layer1x1_film_gated"] = {
+        "input_size": 1, "condition_size": 1, "channels": 4, "bottleneck": 4,
+        "dilations": [1, 2], "kernel_sizes": [3, 3],
+        "activation": [{"type": "Tanh"}, {"type": "Tanh"}],
+        "gating_mode": ["gated", "gated"],
+        "secondary_activation": [{"type": "Sigmoid"}, {"type": "Sigmoid"}],
+        "layer1x1": {"active": True, "groups": 1},
+        "layer1x1_post_film": {"active": True, "shift": True, "groups": 1},
+        "head": head,
+    }
+
+    # head_dilation: a multi-tap head rechannel (kernel 4) with `head_dilation` 3, so
+    # its taps reach back 0, 3, 6 and 9 samples and the receptive field is 16, not the
+    # 10 of the same head undilated. NAM Core v0.6.0 reads the key from the nested
+    # `head` block. An oracle that ignores the key writes the undilated output.
+    cases["head_dilation"] = {
+        "input_size": 1, "condition_size": 1, "channels": 2, "bottleneck": 2,
+        "dilations": [1, 2], "kernel_sizes": [3, 3],
+        "activation": [{"type": "Tanh"}, {"type": "Tanh"}],
+        "gating_mode": ["none", "none"],
+        "layer1x1": {"active": True, "groups": 1},
+        "head": {"out_channels": 1, "kernel_size": 4, "head_dilation": 3, "bias": True},
     }
 
     for name, layer in cases.items():

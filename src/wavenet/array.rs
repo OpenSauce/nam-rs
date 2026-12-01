@@ -49,6 +49,7 @@ impl LayerArray {
         head_in: usize,
         head_size: usize,
         head_kernel_size: usize,
+        head_dilation: usize,
         rechannel_w: Vec<f32>,
         layers: Vec<Layer>,
         head_w: Vec<f32>,
@@ -57,7 +58,14 @@ impl LayerArray {
         Self {
             rechannel: Conv1d::new(input_size, channels, 1, 1, rechannel_w, None),
             layers,
-            head_rechannel: Conv1d::new(head_in, head_size, head_kernel_size, 1, head_w, head_b),
+            head_rechannel: Conv1d::new(
+                head_in,
+                head_size,
+                head_kernel_size,
+                head_dilation,
+                head_w,
+                head_b,
+            ),
             channels,
             head_in,
             head_size,
@@ -160,6 +168,22 @@ impl LayerArray {
         self.head_rechannel.reset();
         for layer in &mut self.layers {
             layer.reset();
+        }
+    }
+
+    pub(super) fn capture_settled(&mut self) {
+        self.rechannel.capture_settled();
+        self.head_rechannel.capture_settled();
+        for layer in &mut self.layers {
+            layer.capture_settled();
+        }
+    }
+
+    pub(super) fn restore_settled(&mut self) {
+        self.rechannel.restore_settled();
+        self.head_rechannel.restore_settled();
+        for layer in &mut self.layers {
+            layer.restore_settled();
         }
     }
 }
@@ -273,6 +297,7 @@ mod tests {
                 channels,
                 head_size,
                 1,
+                1,
                 mk(channels * input_size, 20),
                 vec![tanh_layer(1, 30), tanh_layer(2, 40), tanh_layer(4, 50)],
                 mk(head_size * channels, 60),
@@ -365,7 +390,7 @@ mod tests {
         // rechannel r=1 ; layer: z=2*x+0.5+cond ; relu ; out=3*post+0.1+x ;
         // head_rechannel h=0.5, no bias ; head_in = silence.
         let layer = relu_layer(1, vec![2.0], vec![0.5], vec![1.0], vec![3.0], vec![0.1]);
-        let mut array = LayerArray::new(1, 1, 1, 1, 1, vec![1.0], vec![layer], vec![0.5], None);
+        let mut array = LayerArray::new(1, 1, 1, 1, 1, 1, vec![1.0], vec![layer], vec![0.5], None);
 
         let mut head_out = vec![0.0];
         let mut array_out = vec![0.0];
@@ -382,7 +407,7 @@ mod tests {
         // rechannel=1 ; head_rechannel=1, no bias ; head_in=silence.
         let l0 = relu_layer(1, vec![1.0], vec![0.0], vec![0.0], vec![1.0], vec![0.0]);
         let l1 = relu_layer(1, vec![1.0], vec![0.0], vec![0.0], vec![1.0], vec![0.0]);
-        let mut array = LayerArray::new(1, 1, 1, 1, 1, vec![1.0], vec![l0, l1], vec![1.0], None);
+        let mut array = LayerArray::new(1, 1, 1, 1, 1, 1, vec![1.0], vec![l0, l1], vec![1.0], None);
 
         let mut head_out = vec![0.0];
         let mut array_out = vec![0.0];
@@ -399,6 +424,7 @@ mod tests {
         // head_rechannel weight=2, bias=[1] -> head_out = 2*10 + 1 = 21.
         let layer = relu_layer(1, vec![1.0], vec![0.0], vec![0.0], vec![1.0], vec![0.0]);
         let mut array = LayerArray::new(
+            1,
             1,
             1,
             1,
@@ -422,7 +448,18 @@ mod tests {
     #[test]
     fn channels_and_head_size_reported() {
         let layer = relu_layer(1, vec![1.0], vec![0.0], vec![0.0], vec![1.0], vec![0.0]);
-        let array = LayerArray::new(1, 1, 1, 2, 1, vec![1.0], vec![layer], vec![1.0, 1.0], None);
+        let array = LayerArray::new(
+            1,
+            1,
+            1,
+            2,
+            1,
+            1,
+            vec![1.0],
+            vec![layer],
+            vec![1.0, 1.0],
+            None,
+        );
         assert_eq!(array.channels(), 1);
         assert_eq!(array.head_size(), 2);
     }
@@ -436,8 +473,18 @@ mod tests {
         // Layer: conv w=1 b=0, ignore cond (mix w=0), 1x1 w=1 b=0, ReLU.
         let layer = relu_layer(1, vec![1.0], vec![0.0], vec![0.0], vec![1.0], vec![0.0]);
         // head_rechannel weights [out=1][in=1][k=2] = [w@oldest_tap, w@current_tap] = [10, 1].
-        let mut array =
-            LayerArray::new(1, 1, 1, 1, 2, vec![1.0], vec![layer], vec![10.0, 1.0], None);
+        let mut array = LayerArray::new(
+            1,
+            1,
+            1,
+            1,
+            2,
+            1,
+            vec![1.0],
+            vec![layer],
+            vec![10.0, 1.0],
+            None,
+        );
 
         let mut head_out = vec![0.0];
         let mut array_out = vec![0.0];
@@ -447,5 +494,63 @@ mod tests {
         // t1: input=3 -> acc=3 ; head = 1*3 + 10*2 = 23
         array.process_sample(&[3.0], &[0.0], &[0.0], &mut head_out, &mut array_out);
         assert!((head_out[0] - 23.0).abs() < 1e-6, "t1 head={}", head_out[0]);
+    }
+
+    #[test]
+    fn dilated_head_taps_are_head_dilation_samples_apart() {
+        // As `multitap_head_convolves_accumulated_head_over_time`, with the two head
+        // taps `head_dilation = 3` samples apart instead of adjacent:
+        // head_out[t] = 1*acc[t] + 10*acc[t-3], where acc[t] = relu(input[t]) and
+        // everything before the first sample is silence.
+        let mk_array = || {
+            let layer = relu_layer(1, vec![1.0], vec![0.0], vec![0.0], vec![1.0], vec![0.0]);
+            LayerArray::new(
+                1,
+                1,
+                1,
+                1,
+                2,
+                3,
+                vec![1.0],
+                vec![layer],
+                vec![10.0, 1.0],
+                None,
+            )
+        };
+        let input = [2.0, 3.0, 5.0, 7.0, 11.0, 13.0, 17.0];
+        // t0..t2 see only silence three samples back; from t3 the old tap lands on
+        // input[t-3]: 7 + 10*2, 11 + 10*3, 13 + 10*5, 17 + 10*7.
+        let want = [2.0, 3.0, 5.0, 27.0, 41.0, 63.0, 87.0];
+        let n = input.len();
+
+        let mut array = mk_array();
+        let mut head_out = vec![0.0];
+        let mut array_out = vec![0.0];
+        for (t, (&x, &w)) in input.iter().zip(&want).enumerate() {
+            array.process_sample(&[x], &[0.0], &[0.0], &mut head_out, &mut array_out);
+            assert!((head_out[0] - w).abs() < 1e-6, "t{t} head={}", head_out[0]);
+        }
+
+        // The block path keeps the same history, across a block boundary too.
+        let mut array = mk_array();
+        let mut got = vec![0.0; n];
+        let mut array_out = vec![0.0; n];
+        let silence = vec![0.0; n];
+        let mut lo = 0;
+        for len in [2, 5] {
+            let hi = lo + len;
+            array.process_block(
+                &input[lo..hi],
+                &silence[..len],
+                &silence[..len],
+                &mut got[lo..hi],
+                &mut array_out[..len],
+                len,
+            );
+            lo = hi;
+        }
+        for (t, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!((g - w).abs() < 1e-6, "block t{t} head={g}");
+        }
     }
 }

@@ -2,8 +2,8 @@
 //!
 //! A `.nam` file is a JSON object. The fields here mirror NAM's
 //! `export_config()` / `export_weights()` output (see crate-level attribution).
-//! WaveNet, LSTM, and SlimmableContainer architectures are parsed here (see
-//! [`ModelConfig`]);
+//! WaveNet, LSTM, Linear, SlimmableContainer and Sequential architectures are parsed
+//! here (see [`ModelConfig`]);
 //! the runtime forward passes live in their own modules.
 
 use serde::de::{self, Deserializer};
@@ -18,9 +18,18 @@ use crate::error::Error;
 /// distinct activation per layer) is not modeled and is captured as
 /// [`ActivationSpec::Unsupported`], which the runtime rejects with
 /// [`crate::Error::UnsupportedFeature`] rather than silently mis-running.
+///
+/// `#[non_exhaustive]` so a new shape doesn't break downstream `match`es: give a
+/// `match` on it a wildcard arm.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ActivationSpec {
     /// A single named activation, with an optional negative slope (LeakyReLU).
+    ///
+    /// `#[non_exhaustive]` so a new activation parameter doesn't break downstream
+    /// code: a pattern on it ends in `..`, and a value comes from parsing a `.nam`
+    /// file, not from building the variant.
+    #[non_exhaustive]
     Named {
         /// Activation name, e.g. `"Tanh"`, `"ReLU"`, `"LeakyReLU"`.
         name: String,
@@ -74,17 +83,31 @@ pub const DEFAULT_SAMPLE_RATE: f64 = 48_000.0;
 /// A parsed `.nam` model file.
 ///
 /// This is the *file representation* — the raw config + flat weight blob. To run
-/// inference, build a [`crate::WaveNet`] from it.
+/// inference, build a [`crate::Model`] from it with
+/// [`Model::from_nam`](crate::Model::from_nam).
+///
+/// `#[non_exhaustive]` so a new field doesn't break downstream code: get one from a
+/// loader such as [`NamModel::from_file`], not from a struct literal, and end a
+/// pattern on it in `..`. The same holds for every config struct it contains.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct NamModel {
-    /// `.nam` format version string (e.g. `"0.5.4"`).
+    /// The `.nam` format version the file declares, as written (e.g. `"0.5.4"`).
+    ///
+    /// The loaders accept the versions NAM Core loads, `0.5.0` up to any `0.7.x`,
+    /// and refuse every other with [`Error::UnsupportedVersion`], so the version of
+    /// a file that parsed is in that range. A `0.7.x` after `0.7.0` is one NAM Core
+    /// supports only partially and warns about; it loads here without comment, so
+    /// compare this field if you want to tell the user. A nested model carries a
+    /// version of its own, held to the same range, and it can be a later `0.7.x`
+    /// when this one is not.
     pub version: String,
     /// Model architecture, e.g. `"WaveNet"`.
     pub architecture: String,
     /// Architecture-specific configuration (dispatched on [`Self::architecture`]).
     pub config: ModelConfig,
-    /// Flat weight blob. The final element is `head_scale` (see NAM
-    /// `export_weights`). Stored as `f32` to match NAM Core's inference precision.
+    /// Flat weight blob, in NAM's `export_weights` order. A WaveNet's final element
+    /// is `head_scale`. Stored as `f32` to match NAM Core's inference precision.
     pub weights: Vec<f32>,
     /// Training sample rate. Absent in older files; see [`Self::expected_sample_rate`].
     pub sample_rate: Option<f64>,
@@ -93,7 +116,11 @@ pub struct NamModel {
 }
 
 /// LSTM configuration (NAM `_export_config`).
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct LstmConfig {
     /// Input width (1 for mono amp models).
     pub input_size: usize,
@@ -103,9 +130,42 @@ pub struct LstmConfig {
     pub num_layers: usize,
 }
 
+/// Linear configuration (NAM `_export_config`): an impulse response.
+///
+/// The file's `weights` are the response itself: `receptive_field` taps, starting
+/// with the one applied to the current sample, then one bias when `bias` is set.
+/// [`crate::Linear`] has the details.
+#[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
+pub struct LinearConfig {
+    /// Length of the impulse response in taps: how many input samples, the current
+    /// one included, each output sample is computed from.
+    pub receptive_field: usize,
+    /// Whether one bias, added to every output sample, follows the taps in the
+    /// file's `weights`.
+    pub bias: bool,
+    /// Input channels. `1` when the file omits it, as in NAM Core. Only `1` runs:
+    /// [`crate::Linear::new`] refuses anything else.
+    #[serde(default = "one_channel")]
+    pub in_channels: usize,
+    /// Output channels. `1` when the file omits it, as in NAM Core. Only `1` runs:
+    /// [`crate::Linear::new`] refuses anything else.
+    #[serde(default = "one_channel")]
+    pub out_channels: usize,
+}
+
+/// The channel count a Linear config has when the file does not give one.
+fn one_channel() -> usize {
+    1
+}
+
 /// One entry in a [`SlimmableConfig`]: a complete standalone submodel plus the
 /// width-dial threshold at which it becomes active.
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct SlimmableSubmodel {
     /// Upper width-dial value this submodel covers (NAM Core `max_value`).
     pub max_value: f32,
@@ -115,22 +175,171 @@ pub struct SlimmableSubmodel {
 
 /// `SlimmableContainer` configuration: an ordered list of standalone submodels
 /// selected at runtime by a width dial. The container holds no weights of its own.
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct SlimmableConfig {
     /// Submodels in ascending `max_value` order; the last is the full-width model.
     pub submodels: Vec<SlimmableSubmodel>,
 }
 
-/// Architecture-specific configuration, tagged by `NamModel.architecture`.
+/// `Sequential` configuration: complete models run in series, each on the output of
+/// the one before it. The wrapper holds no weights of its own.
+///
+/// Every child is a whole `.nam` file in its own right, with its own version,
+/// architecture, config and weights, and may be of any architecture, another
+/// Sequential included. Python trainer releases up to and including 0.13.0, the
+/// latest at the time of writing, export bare child configs instead, with every
+/// child's weights concatenated at the top level. NAM Core does not read that
+/// layout and neither does this crate: such a file fails to parse. The trainer's
+/// `main` branch writes the complete-child layout.
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SequentialConfig {
+    /// The child models, in the order the audio passes through them.
+    pub models: Vec<NamModel>,
+}
+
+impl<'de> Deserialize<'de> for SequentialConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        /// What NAM Core requires of each child before it builds one.
+        const REQUIRED: [&str; 4] = ["version", "architecture", "config", "weights"];
+
+        #[derive(Deserialize)]
+        struct Raw {
+            models: Vec<serde_json::Value>,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        let models = raw
+            .models
+            .into_iter()
+            .enumerate()
+            .map(|(i, child)| {
+                // Said here, by name, because the typed parse would only report
+                // whichever key it missed first, and a file in the old layout is
+                // a real thing to be handed.
+                if !REQUIRED.iter().all(|key| child.get(key).is_some()) {
+                    return Err(de::Error::custom(format!(
+                        "Sequential child {i} is not a complete model with version, \
+                         architecture, config and weights (the layout of bare child \
+                         configs and concatenated top-level weights, which Python \
+                         trainer releases up to 0.13.0 export, is not supported)"
+                    )));
+                }
+                serde_json::from_value(child).map_err(de::Error::custom)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { models })
+    }
+}
+
+/// Architecture-specific configuration, tagged by `NamModel.architecture`.
+///
+/// `#[non_exhaustive]` so a new architecture doesn't break downstream `match`es:
+/// give a `match` on it a wildcard arm.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ModelConfig {
     /// WaveNet: a stack of dilated-convolution layer-arrays. Runnable via
     /// [`crate::WaveNet`].
     WaveNet(WaveNetConfig),
     /// LSTM: stacked recurrent layers plus a linear head.
     Lstm(LstmConfig),
+    /// Linear: an impulse response. Runnable via [`crate::Linear`].
+    Linear(LinearConfig),
     /// SlimmableContainer: a width-selectable set of standalone submodels.
     Slimmable(SlimmableConfig),
+    /// Sequential: complete child models run in series.
+    Sequential(SequentialConfig),
+}
+
+/// The oldest `.nam` format version the loaders accept, as `[major, minor, patch]`.
+/// NAM Core's `EARLIEST_SUPPORTED_NAM_FILE_VERSION`.
+const EARLIEST_SUPPORTED_VERSION: [i32; 3] = [0, 5, 0];
+
+/// The newest `.nam` format version NAM Core supports in full, its
+/// `LATEST_FULLY_SUPPORTED_NAM_FILE_VERSION`. A later patch of the same minor still
+/// loads; see [`is_supported_version`].
+const LATEST_FULLY_SUPPORTED_VERSION: [i32; 3] = [0, 7, 0];
+
+/// Splits a version into `[major, minor, patch]`, or `None` when it is not three
+/// dot-separated runs of ASCII digits that each fit an `i32`.
+///
+/// That is what NAM Core reads: it matches the string against `^\d+\.\d+\.\d+$`,
+/// then takes each component with `std::stoi`, which fails on one too large for an
+/// `int`. Leading zeros pass. A sign, whitespace, a `v` prefix, a pre-release suffix
+/// or a fourth component do not.
+fn parse_version(version: &str) -> Option<[i32; 3]> {
+    let mut components = version.split('.');
+    let mut parsed = [0; 3];
+    for slot in &mut parsed {
+        let component = components.next()?;
+        if component.is_empty() || !component.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        *slot = component.parse().ok()?;
+    }
+    components.next().is_none().then_some(parsed)
+}
+
+/// Whether NAM Core loads a `.nam` file that declares this version: its
+/// `is_version_supported` (`NAM/get_dsp.cpp`, v0.6.0).
+///
+/// NAM Core gives one of three answers. *Yes* runs from the earliest supported
+/// version to the latest fully supported one. *Partial* is a later patch of the
+/// latest minor: NAM Core prints a warning and loads the file all the same. A
+/// library has nowhere to print, so both are `true` here. *No* is everything else:
+/// older than the earliest, a newer minor, a newer major, or a string
+/// [`parse_version`] cannot read.
+fn is_supported_version(version: &str) -> bool {
+    let Some(parsed) = parse_version(version) else {
+        return false;
+    };
+    let [major, minor, _] = parsed;
+    let [latest_major, latest_minor, _] = LATEST_FULLY_SUPPORTED_VERSION;
+    // Arrays compare component by component, major first.
+    parsed >= EARLIEST_SUPPORTED_VERSION && major <= latest_major && minor <= latest_minor
+}
+
+/// The first version in `file` that [`is_supported_version`] refuses: the file's
+/// own, then those of the models nested in it, in file order. NAM Core checks them
+/// in that order too, each nested model as it is built.
+///
+/// A nested model is looked for only where the file's architecture reads one, in a
+/// WaveNet's `condition_dsp`, a SlimmableContainer's submodels and a Sequential's
+/// children, so a stray key that nothing parses is not held to a version. A model
+/// with no `version` string has nothing to refuse here, and the typed parse reports
+/// it.
+fn first_unsupported_version(file: &serde_json::Value) -> Option<&str> {
+    let version = file.get("version")?.as_str()?;
+    if !is_supported_version(version) {
+        return Some(version);
+    }
+    let config = file.get("config")?;
+    match file.get("architecture")?.as_str()? {
+        "WaveNet" => first_unsupported_version(config.get("condition_dsp")?),
+        "SlimmableContainer" => config
+            .get("submodels")?
+            .as_array()?
+            .iter()
+            .filter_map(|submodel| submodel.get("model"))
+            .find_map(first_unsupported_version),
+        "Sequential" => config
+            .get("models")?
+            .as_array()?
+            .iter()
+            .find_map(first_unsupported_version),
+        _ => None,
+    }
 }
 
 impl<'de> Deserialize<'de> for NamModel {
@@ -154,6 +363,13 @@ impl<'de> Deserialize<'de> for NamModel {
         }
 
         let raw = Raw::deserialize(deserializer)?;
+        // The loaders refuse an unsupported version with a typed error before they
+        // get here. This covers a `NamModel` deserialized any other way, and the
+        // models nested in it. `config` is still raw, so nothing whose shape
+        // depends on the version has been read yet.
+        if !is_supported_version(&raw.version) {
+            return Err(de::Error::custom(Error::UnsupportedVersion(raw.version)));
+        }
         let config = match raw.architecture.as_str() {
             "WaveNet" => {
                 let raw_wn: RawWaveNetConfig =
@@ -163,7 +379,13 @@ impl<'de> Deserialize<'de> for NamModel {
             "LSTM" => {
                 ModelConfig::Lstm(serde_json::from_value(raw.config).map_err(de::Error::custom)?)
             }
+            "Linear" => {
+                ModelConfig::Linear(serde_json::from_value(raw.config).map_err(de::Error::custom)?)
+            }
             "SlimmableContainer" => ModelConfig::Slimmable(
+                serde_json::from_value(raw.config).map_err(de::Error::custom)?,
+            ),
+            "Sequential" => ModelConfig::Sequential(
                 serde_json::from_value(raw.config).map_err(de::Error::custom)?,
             ),
             other => {
@@ -390,26 +612,124 @@ impl NamModel {
     /// Read and parse a `.nam` model from a file on disk.
     ///
     /// Convenience over [`std::fs::read_to_string`] + [`Self::from_json_str`].
-    /// Returns [`Error::Io`] if the file can't be read, or [`Error::Json`] if its
-    /// contents aren't valid `.nam` JSON. An unknown architecture returns
-    /// [`Error::UnsupportedArchitecture`].
+    /// Returns [`Error::Io`] if the file can't be read as UTF-8 text, or
+    /// [`Error::Json`] if its contents aren't valid `.nam` JSON. A file version
+    /// outside the supported range returns [`Error::UnsupportedVersion`], and an
+    /// unknown architecture returns [`Error::UnsupportedArchitecture`].
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, Error> {
-        Self::from_json_str(&std::fs::read_to_string(path)?)
+        Self::parse(std::fs::read_to_string(path)?.as_bytes())
     }
 
     /// Parse a `.nam` model from a JSON string already in memory.
     ///
-    /// Returns [`Error::UnsupportedArchitecture`] when the file declares an
-    /// architecture this crate does not support.
+    /// Returns [`Error::Json`] if the text isn't valid `.nam` JSON,
+    /// [`Error::UnsupportedVersion`] when the file, or a model nested in it,
+    /// declares a version outside the supported range, or
+    /// [`Error::UnsupportedArchitecture`] when the file declares an architecture
+    /// this crate does not support. If you hold bytes rather than a `&str`, use
+    /// [`Self::from_slice`] instead of converting them.
     pub fn from_json_str(json: &str) -> Result<Self, Error> {
-        let value: serde_json::Value = serde_json::from_str(json)?;
+        Self::parse(json.as_bytes())
+    }
+
+    /// Parse a `.nam` model from raw bytes already in memory — a download, an
+    /// archive entry, an [`include_bytes!`] blob.
+    ///
+    /// A `.nam` file is UTF-8 JSON, and the bytes are parsed as they stand: no
+    /// intermediate `String` is built, so there is no need to go through
+    /// [`String::from_utf8`] to reach [`Self::from_json_str`].
+    ///
+    /// Fails exactly as [`Self::from_json_str`] does on the same document:
+    /// [`Error::Json`] if the bytes aren't valid `.nam` JSON,
+    /// [`Error::UnsupportedVersion`] for a version outside the supported range, or
+    /// [`Error::UnsupportedArchitecture`] when the file declares an architecture
+    /// this crate does not support. Bytes that are not valid UTF-8 are not valid
+    /// JSON, and are reported as [`Error::Json`] too.
+    ///
+    /// ```
+    /// use nam_rs::NamModel;
+    ///
+    /// let bytes: &[u8] = br#"{
+    ///     "version": "0.5.4", "architecture": "LSTM",
+    ///     "config": { "input_size": 1, "hidden_size": 8, "num_layers": 1 },
+    ///     "weights": [0.0]
+    /// }"#;
+    ///
+    /// let file = NamModel::from_slice(bytes)?;
+    /// assert_eq!(file.architecture, "LSTM");
+    /// # Ok::<(), nam_rs::Error>(())
+    /// ```
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, Error> {
+        Self::parse(bytes)
+    }
+
+    /// Read and parse a `.nam` model from any [`std::io::Read`] source.
+    ///
+    /// This is a convenience, not a fast path. It reads `reader` to its end into
+    /// a temporary buffer that starts empty and grows as it fills, then parses
+    /// that buffer as [`Self::from_slice`] does. Reading into a `Vec<u8>` yourself
+    /// and calling [`Self::from_slice`] is never slower, and is faster whenever
+    /// you already hold the bytes (it skips the copy) or know the length up front
+    /// (it skips the regrowth) — so don't wrap bytes in a [`std::io::Cursor`] to
+    /// call this.
+    ///
+    /// The whole input must be one `.nam` document, and the call blocks until the
+    /// reader reports end-of-input. The buffer is unbounded: cap an untrusted
+    /// source with [`std::io::Read::take`]. A `&mut R` is itself a reader, so pass
+    /// one to keep ownership of yours.
+    ///
+    /// Returns [`Error::Io`] if the reader fails, carrying its error unchanged.
+    /// Otherwise fails exactly as [`Self::from_slice`] does on the bytes read:
+    /// [`Error::Json`] if they aren't valid `.nam` JSON (including bytes that are
+    /// not UTF-8), [`Error::UnsupportedVersion`] for a version outside the
+    /// supported range, or [`Error::UnsupportedArchitecture`] for an architecture
+    /// this crate does not support.
+    ///
+    /// ```no_run
+    /// use nam_rs::NamModel;
+    ///
+    /// // e.g. `my-tool < model.nam`
+    /// let file = NamModel::from_reader(std::io::stdin().lock())?;
+    /// # Ok::<(), nam_rs::Error>(())
+    /// ```
+    pub fn from_reader<R: std::io::Read>(mut reader: R) -> Result<Self, Error> {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        Self::parse(&bytes)
+    }
+
+    /// Turns one `.nam` document into a [`NamModel`]. Every public loader ends
+    /// here and none calls `serde_json` itself, so they cannot drift apart in what
+    /// they accept or how they fail.
+    ///
+    /// Bytes are the common denominator: a byte caller needs no `String` and a
+    /// `&str` caller converts for free.
+    ///
+    /// Input that is not UTF-8 is [`Error::Json`], and it is the `Value` pass below
+    /// that guarantees it: that pass reads every string in the document. The typed
+    /// parse alone would not, because `serde_json` skips the string values of fields
+    /// it ignores without validating them.
+    fn parse(json: &[u8]) -> Result<Self, Error> {
+        let value: serde_json::Value = serde_json::from_slice(json)?;
+        // Name an unsupported version before the typed parse gets to it, the file's
+        // or a nested model's. From there it could only surface as an opaque
+        // `Error::Json`, and more likely as a complaint about a field, since a file
+        // of another version need not have the shape the typed parse expects. NAM
+        // Core checks the version before the architecture too.
+        if let Some(version) = first_unsupported_version(&value) {
+            return Err(Error::UnsupportedVersion(version.to_owned()));
+        }
+        // Name an unknown architecture before the typed parse gets to it, likewise.
         if let Some(architecture) = value.get("architecture").and_then(|value| value.as_str()) {
-            if !matches!(architecture, "WaveNet" | "LSTM" | "SlimmableContainer") {
+            if !matches!(
+                architecture,
+                "WaveNet" | "LSTM" | "Linear" | "SlimmableContainer" | "Sequential"
+            ) {
                 return Err(Error::UnsupportedArchitecture(architecture.to_owned()));
             }
         }
 
-        Ok(serde_json::from_str(json)?)
+        Ok(serde_json::from_slice(json)?)
     }
 
     /// The sample rate, in Hz, the model expects its input to be at — falling back
@@ -422,9 +742,52 @@ impl NamModel {
     /// different rate, resample to this rate before [`crate::Model::process_buffer`]
     /// and back afterwards — resampling is the caller's responsibility. Mirrors NAM
     /// Core's `GetExpectedSampleRate()`.
+    ///
+    /// A Sequential that states no rate of its own takes its children's, as in NAM
+    /// Core: the rate of the first child that has one, and the default only when
+    /// none does. The children cannot disagree, because
+    /// [`Model::from_nam`](crate::Model::from_nam) refuses a chain whose stated
+    /// rates differ.
     #[must_use]
     pub fn expected_sample_rate(&self) -> f64 {
-        self.sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE)
+        match &self.config {
+            ModelConfig::Sequential(_) => {
+                self.resolved_sample_rate().unwrap_or(DEFAULT_SAMPLE_RATE)
+            }
+            _ => self.sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE),
+        }
+    }
+
+    /// The sample rate the file states, or `None` where NAM Core takes the rate as
+    /// unknown: the file states no `sample_rate`, or states `-1`, which is the value
+    /// NAM Core holds for a rate it does not know.
+    ///
+    /// The load checks that compare a nested model's rate with that of the model
+    /// around it read this and not [`Self::expected_sample_rate`]. NAM Core compares
+    /// what the files state, and the 48 kHz assumed there would turn an unknown rate
+    /// into one that agrees with 48 kHz and disagrees with every other. (For the
+    /// nested model's side they read [`Self::resolved_sample_rate`], which is this
+    /// for every architecture but a Sequential.)
+    pub(crate) fn known_sample_rate(&self) -> Option<f64> {
+        const UNKNOWN: f64 = -1.0;
+        self.sample_rate.filter(|&rate| rate != UNKNOWN)
+    }
+
+    /// The sample rate this model presents to a model it is nested in: NAM Core's
+    /// `GetExpectedSampleRate()`, with `None` for its unknown rate.
+    ///
+    /// That is the rate the file states ([`Self::known_sample_rate`]) for every
+    /// architecture but one. A Sequential that states none takes the rate of its
+    /// first child that presents one (`resolve_expected_sample_rate` in NAM Core's
+    /// `sequential.cpp`), so a parent that compares rates has to compare this and
+    /// not the file's own field.
+    pub(crate) fn resolved_sample_rate(&self) -> Option<f64> {
+        match (self.known_sample_rate(), &self.config) {
+            (None, ModelConfig::Sequential(cfg)) => {
+                cfg.models.iter().find_map(Self::resolved_sample_rate)
+            }
+            (rate, _) => rate,
+        }
     }
 
     /// The file's descriptive [`Metadata`] — name, gear, tone, trainer, date, loudness
@@ -478,7 +841,11 @@ impl NamModel {
 }
 
 /// Activation gating mode for a WaveNet layer (NAMCore `GatingMode`).
+///
+/// `#[non_exhaustive]` so a new mode doesn't break downstream `match`es: give a
+/// `match` on it a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GatingMode {
     /// No gating: `out = activation(z)`.
     None,
@@ -502,7 +869,11 @@ impl GatingMode {
 
 /// A layer's residual 1×1 (`layer1x1`): maps the activated bottleneck back to
 /// `channels`. Active by default (the A1 `_1x1`).
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Layer1x1Config {
     /// Whether the 1×1 is present (inactive ⇒ identity residual, needs bottleneck==channels).
     pub active: bool,
@@ -535,7 +906,11 @@ impl Layer1x1Config {
 /// A layer's head 1×1 (`head1x1`): an optional 1×1 producing this layer's head
 /// contribution. Inactive by default (then the head contribution is the activated
 /// bottleneck directly).
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Head1x1Config {
     /// Whether the head 1×1 is present.
     pub active: bool,
@@ -564,7 +939,11 @@ impl Head1x1Config {
 
 /// One FiLM block (`*_pre_film` / `*_post_film`): conditions a scale (+ optional
 /// shift) from the conditioning signal. Absent or `false` ⇒ inactive.
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FilmConfig {
     /// Whether this FiLM site is applied.
     pub active: bool,
@@ -597,7 +976,11 @@ impl FilmConfig {
 
 /// Post-stack head (`config.head`): a stack of `activation → Conv1D` applied after
 /// the layer-arrays. `None` for A1 / current A2 defaults.
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PostStackHeadConfig {
     /// Hidden channel count between head convs.
     pub channels: usize,
@@ -611,7 +994,11 @@ pub struct PostStackHeadConfig {
 
 /// WaveNet configuration: layer-arrays, optional post-stack head + condition DSP,
 /// and the output scale. Per-layer quantities are normalized into `Vec`s.
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct WaveNetConfig {
     /// One config per layer-array.
     pub layers: Vec<LayerArrayConfig>,
@@ -621,7 +1008,9 @@ pub struct WaveNetConfig {
     pub head_scale: f32,
     /// Input channels (default 1).
     pub in_channels: usize,
-    /// Optional nested conditioning DSP.
+    /// Optional nested conditioning DSP. It parses with whatever `sample_rate` it
+    /// states, and building a model then refuses one that is not at this WaveNet's
+    /// rate: see "Sample rate" in the crate-level docs.
     pub condition_dsp: Option<Box<NamModel>>,
 }
 
@@ -705,7 +1094,11 @@ impl RawWaveNetConfig {
 /// quantity is a `Vec` of length `dilations.len()`. Built from the on-disk JSON by
 /// the internal `RawLayerArrayConfig::normalize`; A1 files fill the A2 fields with
 /// defaults.
+///
+/// `#[non_exhaustive]` so a new config key doesn't break downstream code: read it
+/// from a parsed [`NamModel`], not from a struct literal.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LayerArrayConfig {
     /// Input channels into the array (1 for the first array).
     pub input_size: usize,
@@ -734,6 +1127,13 @@ pub struct LayerArrayConfig {
     pub head_size: usize,
     /// Head rechannel kernel size (1 for A1; e.g. 16 for A2 conv heads).
     pub head_kernel_size: usize,
+    /// Head rechannel dilation: how many samples apart its taps are, so that the
+    /// head reaches back `(head_kernel_size - 1) * head_dilation` samples. It is
+    /// the `head_dilation` key of the file's nested `head` block, as NAM Core
+    /// v0.6.0 reads it, and `1` when the key is absent or the array has no such
+    /// block (the A1 `head_size` / `head_bias` form). A parsed config never holds
+    /// `0`: the parser refuses it.
+    pub head_dilation: usize,
     /// Whether the head rechannel has a bias.
     pub head_bias: bool,
     /// Residual 1×1 config.
@@ -752,7 +1152,7 @@ pub struct LayerArrayConfig {
     pub activation_pre_film: FilmConfig,
     /// FiLM: applied to the activation output.
     pub activation_post_film: FilmConfig,
-    /// FiLM: applied to the layer1x1 output (BLENDED branch only, per NAMCore).
+    /// FiLM: applied to the layer1x1 output, under every gating mode.
     pub layer1x1_post_film: FilmConfig,
     /// FiLM: applied to the head1x1 output.
     pub head1x1_post_film: FilmConfig,
@@ -765,8 +1165,8 @@ impl LayerArrayConfig {
     /// guards that they are all equal before building (mixed modes are an
     /// `UnsupportedFeature`). This accessor encapsulates that post-guard invariant
     /// — the single uniform mode — instead of indexing `gating_modes[0]` at each use
-    /// site (which would panic on a directly-constructed empty-vec config, since the
-    /// struct is `pub`). Returns [`GatingMode::None`] for an empty list.
+    /// site (which would panic on a config whose `gating_modes` a caller has emptied,
+    /// since the field is `pub`). Returns [`GatingMode::None`] for an empty list.
     pub fn gating_mode(&self) -> GatingMode {
         self.gating_modes
             .first()
@@ -870,7 +1270,7 @@ impl RawLayerArrayConfig {
             None => vec![default_sigmoid(); n],
         };
 
-        let (head_size, head_kernel_size, head_bias) = match &self.head {
+        let (head_size, head_kernel_size, head_dilation, head_bias) = match &self.head {
             Some(h) if !h.is_null() => {
                 let out = h
                     .get("out_channels")
@@ -885,13 +1285,23 @@ impl RawLayerArrayConfig {
                 // every real exporter writes — so a hand-edited file missing it still
                 // loads with the NAMCore-default behavior rather than erroring.
                 let bias = h.get("bias").and_then(|x| x.as_bool()).unwrap_or(true);
-                (out, k, bias)
+                // Optional, and 1 when absent, as in NAM Core v0.6.0
+                // (`wavenet/model.cpp`). A key that is there has to hold a count of
+                // samples: NAM Core throws on a null or a string, and this errors.
+                let dilation = match h.get("head_dilation") {
+                    None => 1,
+                    Some(d) => d
+                        .as_u64()
+                        .and_then(|d| usize::try_from(d).ok())
+                        .ok_or("layer-array head_dilation must be a positive integer")?,
+                };
+                (out, k, dilation, bias)
             }
             _ => {
                 let hs = self
                     .head_size
                     .ok_or("layer-array missing head_size (and no head object)")?;
-                (hs, 1, self.head_bias.unwrap_or(false))
+                (hs, 1, 1, self.head_bias.unwrap_or(false))
             }
         };
 
@@ -902,6 +1312,13 @@ impl RawLayerArrayConfig {
         // (`wavenet/model.cpp`); mirror that here as a clean `Err`, not a panic.
         if head_kernel_size == 0 {
             return Err("layer-array head_kernel_size must be >= 1".into());
+        }
+        // NAM Core does not check `head_dilation`. It runs a 0, with every tap of the
+        // head reading the current sample, and it reads outside its buffer on a
+        // negative one. Neither is a head any exporter writes, so a 0 is refused
+        // here, as a 0 in `dilations` is below. (A negative one never parses.)
+        if head_dilation == 0 {
+            return Err("layer-array head_dilation must be a positive integer".into());
         }
         if self.channels == 0 {
             return Err("layer-array channels must be >= 1".into());
@@ -971,6 +1388,7 @@ impl RawLayerArrayConfig {
             groups_input_mixin,
             head_size,
             head_kernel_size,
+            head_dilation,
             head_bias,
             layer1x1,
             head1x1,
@@ -1069,6 +1487,7 @@ mod layer_array_normalize_tests {
         assert_eq!(la.gating_modes, vec![GatingMode::None; 3]);
         assert_eq!(la.head_size, 1);
         assert_eq!(la.head_kernel_size, 1);
+        assert_eq!(la.head_dilation, 1);
         assert!(!la.head_bias);
         assert!(la.layer1x1.active);
         assert!(!la.head1x1.active);
@@ -1106,10 +1525,38 @@ mod layer_array_normalize_tests {
         assert_eq!(la.gating_modes, vec![GatingMode::None; 3]);
         assert_eq!(la.head_size, 1);
         assert_eq!(la.head_kernel_size, 16);
+        assert_eq!(la.head_dilation, 1);
         assert!(la.head_bias);
         assert_eq!(la.bottleneck, 3);
         assert_eq!(la.activations.len(), 3);
         assert!(!la.conv_pre_film.active);
+    }
+
+    /// The two nested-head configs of NAM Core's own parser test
+    /// (`tools/test/test_wavenet/test_layer_head_config.cpp`, v0.6.0), which asserts
+    /// `head_dilation == 1` for the first and `== 3` for the second.
+    #[test]
+    fn nested_head_dilation_is_parsed_and_defaults_to_one() {
+        let nested_head = |head: serde_json::Value| {
+            norm(serde_json::json!({
+                "input_size": 1, "condition_size": 1, "head": head, "channels": 2,
+                "kernel_size": 1, "dilations": [1], "activation": "ReLU"
+            }))
+        };
+
+        let absent = nested_head(serde_json::json!({
+            "out_channels": 1, "kernel_size": 3, "bias": true
+        }));
+        assert_eq!(absent.head_kernel_size, 3);
+        assert_eq!(absent.head_dilation, 1);
+
+        let three = nested_head(serde_json::json!({
+            "out_channels": 1, "kernel_size": 3, "head_dilation": 3, "bias": true
+        }));
+        assert_eq!(three.head_size, 1);
+        assert_eq!(three.head_kernel_size, 3);
+        assert_eq!(three.head_dilation, 3);
+        assert!(three.head_bias);
     }
 
     #[test]
@@ -1219,6 +1666,30 @@ mod layer_array_normalize_tests {
             });
         });
         assert!(raw.normalize().is_err());
+    }
+
+    /// The baseline array with a nested 3-tap head carrying `head_dilation`.
+    fn raw_with_head_dilation(head_dilation: serde_json::Value) -> RawLayerArrayConfig {
+        raw_layer_array(|v| {
+            v.as_object_mut().unwrap().remove("head_size");
+            v["head"] = serde_json::json!({
+                "out_channels": 1, "kernel_size": 3, "head_dilation": head_dilation,
+                "bias": false
+            });
+        })
+    }
+
+    #[test]
+    fn head_dilation_that_is_not_a_positive_integer_is_an_error() {
+        use serde_json::json;
+        // Guard: the helper's form is valid for a value that should pass.
+        let ok = raw_with_head_dilation(json!(2)).normalize().unwrap();
+        assert_eq!(ok.head_dilation, 2);
+
+        for bad in [json!(0), json!(-1), json!(1.5), json!(null), json!("3")] {
+            let raw = raw_with_head_dilation(bad.clone());
+            assert!(raw.normalize().is_err(), "head_dilation {bad} must error");
+        }
     }
 }
 

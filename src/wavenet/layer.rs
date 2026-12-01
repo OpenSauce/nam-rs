@@ -1,5 +1,5 @@
-//! A single WaveNet layer: a faithful port of NeuralAmpModelerCore v0.5.3
-//! `detail::Layer::Process` (cross-checked against NAM's Python `_Layer`).
+//! A single WaveNet layer: a faithful port of NeuralAmpModelerCore
+//! `detail::Layer::Process` as of v0.6.0 (cross-checked against NAM's Python `_Layer`).
 //!
 //! The pipeline, in NAMCore's exact order, for input `x` and conditioning `c`:
 //!
@@ -12,9 +12,13 @@
 //! act     = gating(z) ; activation_post_film(act, c)                 // bottleneck rows
 //! head_contrib = head1x1?(act) (+ head1x1_post_film_) ?? act
 //! head_accum += head_contrib
-//! res     = layer1x1?(act) (+ layer1x1_post_film_, BLENDED only) ; out = x + res
+//! res     = layer1x1?(act) (+ layer1x1_post_film_) ; out = x + res
 //!           // or, if layer1x1 inactive: out = x  (requires bottleneck == channels)
 //! ```
+//!
+//! `layer1x1_post_film` runs under every gating mode. NAMCore up to v0.5.4 applied it
+//! only under BLENDED, which dropped the modulation the trainer had applied; v0.6.0
+//! fixed that, and this port follows v0.6.0.
 //!
 //! `mid = gating.input_rows()` (= `bottleneck` for NONE, `2·bottleneck` for
 //! GATED/BLENDED). All scratch is pre-allocated in [`Layer::new`]; the `process_*`
@@ -292,10 +296,9 @@ impl Layer {
         // 6. residual.
         if let Some(l) = &mut self.layer1x1 {
             l.process_sample(&self.act, &mut self.res);
-            if self.mode == GatingMode::Blended {
-                if let Some(f) = &mut self.films[6] {
-                    f.process_sample_(&mut self.res, condition);
-                }
+            // layer1x1_post_film is independent of the gating mode.
+            if let Some(f) = &mut self.films[6] {
+                f.process_sample_(&mut self.res, condition);
             }
             for (o, (r, x)) in out.iter_mut().zip(self.res.iter().zip(input)) {
                 *o = *r + *x;
@@ -402,10 +405,9 @@ impl Layer {
         // 6. residual.
         if let Some(l) = &mut self.layer1x1 {
             l.process_block(&self.act_blk[..bn * n], &mut self.res_blk[..ch * n], n);
-            if self.mode == GatingMode::Blended {
-                if let Some(f) = &mut self.films[6] {
-                    f.process_block_(&mut self.res_blk[..ch * n], condition, n);
-                }
+            // layer1x1_post_film is independent of the gating mode.
+            if let Some(f) = &mut self.films[6] {
+                f.process_block_(&mut self.res_blk[..ch * n], condition, n);
             }
             for (o, (r, x)) in out.iter_mut().zip(self.res_blk[..ch * n].iter().zip(input)) {
                 *o = *r + *x;
@@ -426,6 +428,34 @@ impl Layer {
         }
         for f in self.films.iter_mut().flatten() {
             f.reset();
+        }
+    }
+
+    pub(super) fn capture_settled(&mut self) {
+        self.conv.capture_settled();
+        self.mixin.capture_settled();
+        if let Some(l) = &mut self.layer1x1 {
+            l.capture_settled();
+        }
+        if let Some(h) = &mut self.head1x1 {
+            h.capture_settled();
+        }
+        for f in self.films.iter_mut().flatten() {
+            f.capture_settled();
+        }
+    }
+
+    pub(super) fn restore_settled(&mut self) {
+        self.conv.restore_settled();
+        self.mixin.restore_settled();
+        if let Some(l) = &mut self.layer1x1 {
+            l.restore_settled();
+        }
+        if let Some(h) = &mut self.head1x1 {
+            h.restore_settled();
+        }
+        for f in self.films.iter_mut().flatten() {
+            f.restore_settled();
         }
     }
 }
@@ -862,92 +892,94 @@ mod tests {
         assert_eq!(out, vec![20.0]);
     }
 
+    /// `layer1x1_post_film` is independent of the gating mode: it modulates the
+    /// layer1x1 output whenever layer1x1 is active. (NAMCore <= v0.5.4 applied it only
+    /// under BLENDED; v0.6.0 fixed that to match the trainer.) Under each mode a
+    /// scale-only FiLM of 3 must triple the residual and leave the head contribution
+    /// alone, on the per-sample and the block path alike.
     #[test]
-    fn layer1x1_post_film_applies_only_in_blended_branch() {
-        // BLENDED channels=1 bottleneck=1 mid=2. Reuse blended_layer values:
-        // z=[-2,0] -> act=-1. layer1x1 W[1]=[1] b[0] -> res=-1.
-        // layer1x1_post_film[6] scale-only W=[3.0] b[0], cond=1 -> res = -1*3 = -3.
-        // out = input + res = 1 + (-3) = -2. head += act = -1.
-        let gating = Gating::new(
-            GatingMode::Blended,
-            Activation::Relu,
-            Activation::Sigmoid,
-            1,
-        );
-        let mut films: [Option<(Vec<f32>, Vec<f32>)>; 8] =
-            [None, None, None, None, None, None, None, None];
-        films[6] = Some((vec![3.0], vec![0.0]));
-        let mut layer = Layer::new(
-            LayerDims {
-                channels: 1,
-                bottleneck: 1,
-                condition_size: 1,
-                kernel: 1,
-                dilation: 1,
-                groups_input: 1,
-                groups_input_mixin: 1,
-                layer1x1_groups: 1,
-                head1x1_groups: 1,
-                head1x1_out: None,
-                film_shift: [false; 8],
-                film_groups: [1; 8],
-            },
-            gating,
-            LayerWeights {
-                conv_w: vec![-2.0, 0.0],
-                conv_b: vec![0.0, 0.0],
-                mix_w: vec![0.0, 0.0],
-                layer1x1_w: Some(vec![1.0]),
-                layer1x1_b: Some(vec![0.0]),
-                head1x1_w: None,
-                head1x1_b: None,
-                films,
-            },
-        );
-        let mut head = vec![0.0];
-        let mut out = vec![0.0];
-        layer.process_sample(&[1.0], &[1.0], &mut head, &mut out);
-        assert!((head[0] - (-1.0)).abs() < 1e-6, "head={}", head[0]);
-        assert!((out[0] - (-2.0)).abs() < 1e-6, "out={}", out[0]);
+    fn layer1x1_post_film_applies_under_every_gating_mode() {
+        // channels=1, bottleneck=1, kernel=1. layer1x1 is W=[1] b=[0], so res = act.
+        // films[6] (layer1x1_post) is scale-only W=[3] b=[0]; with cond=1 the scale is 3.
+        let build = |mode: GatingMode, with_film: bool| {
+            let gating = Gating::new(mode, Activation::Relu, Activation::Sigmoid, 1);
+            let mid = gating.input_rows();
+            // Drive the primary row only; a secondary row (GATED/BLENDED) stays at 0.
+            let mut conv_w = vec![0.0; mid];
+            conv_w[0] = 3.0;
+            let mut films: [Option<(Vec<f32>, Vec<f32>)>; 8] =
+                [None, None, None, None, None, None, None, None];
+            if with_film {
+                films[6] = Some((vec![3.0], vec![0.0]));
+            }
+            Layer::new(
+                LayerDims {
+                    channels: 1,
+                    bottleneck: 1,
+                    condition_size: 1,
+                    kernel: 1,
+                    dilation: 1,
+                    groups_input: 1,
+                    groups_input_mixin: 1,
+                    layer1x1_groups: 1,
+                    head1x1_groups: 1,
+                    head1x1_out: None,
+                    film_shift: [false; 8],
+                    film_groups: [1; 8],
+                },
+                gating,
+                LayerWeights {
+                    conv_w,
+                    conv_b: vec![0.0; mid],
+                    mix_w: vec![0.0; mid],
+                    layer1x1_w: Some(vec![1.0]),
+                    layer1x1_b: Some(vec![0.0]),
+                    head1x1_w: None,
+                    head1x1_b: None,
+                    films,
+                },
+            )
+        };
 
-        // Same films[6] present, but NONE gating: the layer1x1_post_film must be IGNORED.
-        let gating_n = Gating::new(GatingMode::None, Activation::Relu, Activation::Sigmoid, 1);
-        let mut films_n: [Option<(Vec<f32>, Vec<f32>)>; 8] =
-            [None, None, None, None, None, None, None, None];
-        films_n[6] = Some((vec![3.0], vec![0.0]));
-        let mut layer_n = Layer::new(
-            LayerDims {
-                channels: 1,
-                bottleneck: 1,
-                condition_size: 1,
-                kernel: 1,
-                dilation: 1,
-                groups_input: 1,
-                groups_input_mixin: 1,
-                layer1x1_groups: 1,
-                head1x1_groups: 1,
-                head1x1_out: None,
-                film_shift: [false; 8],
-                film_groups: [1; 8],
-            },
-            gating_n,
-            LayerWeights {
-                conv_w: vec![3.0],
-                conv_b: vec![0.0],
-                mix_w: vec![0.0],
-                layer1x1_w: Some(vec![1.0]),
-                layer1x1_b: Some(vec![0.0]),
-                head1x1_w: None,
-                head1x1_b: None,
-                films: films_n,
-            },
-        );
-        // input=1 -> conv_out=3 -> z=3 -> act=relu(3)=3. res=1*3=3 (NO post_film scaling).
-        // out = input + res = 1 + 3 = 4.
-        let mut head_n = vec![0.0];
-        let mut out_n = vec![0.0];
-        layer_n.process_sample(&[1.0], &[1.0], &mut head_n, &mut out_n);
-        assert!((out_n[0] - 4.0).abs() < 1e-6, "NONE out={}", out_n[0]);
+        for mode in [GatingMode::None, GatingMode::Gated, GatingMode::Blended] {
+            let run = |with_film: bool| {
+                let mut layer = build(mode, with_film);
+                let mut head = vec![0.0];
+                let mut out = vec![0.0];
+                layer.process_sample(&[1.0], &[1.0], &mut head, &mut out);
+                (head[0], out[0])
+            };
+            let (head_plain, out_plain) = run(false);
+            let (head_film, out_film) = run(true);
+
+            // out = input + res, with input = 1.
+            let res_plain = out_plain - 1.0;
+            let res_film = out_film - 1.0;
+            assert!(
+                res_plain.abs() > 0.5,
+                "{mode:?}: test premise, residual must be non-zero (got {res_plain})"
+            );
+            assert!(
+                (res_film - 3.0 * res_plain).abs() < 1e-6,
+                "{mode:?}: FiLM must scale the residual by 3: plain {res_plain}, film {res_film}"
+            );
+            assert!(
+                (head_film - head_plain).abs() < 1e-6,
+                "{mode:?}: head contribution must not see the layer1x1 FiLM"
+            );
+
+            // Block path: kernel 1 has no history, so both frames equal the sample result.
+            let mut layer = build(mode, true);
+            let mut bhead = vec![0.0; 2];
+            let mut bout = vec![0.0; 2];
+            layer.process_block(&[1.0, 1.0], &[1.0, 1.0], &mut bhead, &mut bout, 2);
+            for (t, o) in bout.iter().enumerate() {
+                assert!(
+                    (o - out_film).abs() < 1e-6,
+                    "{mode:?}: block frame {t} = {o}, per-sample = {out_film}"
+                );
+            }
+        }
     }
 
     /// Block ≡ per-sample with several FiLM sites active (conv_pre scale, conv_post

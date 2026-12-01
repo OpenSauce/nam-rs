@@ -11,12 +11,14 @@ use serde::Deserialize;
 
 use crate::error::Error;
 
-/// How a layer-array's `activation` field was specified in the `.nam`.
+/// One activation as a `.nam` file specifies it, in an `activation` or
+/// `secondary_activation` field.
 ///
 /// NAM A1 writes a bare string (`"Tanh"`); A2 may write a dict
-/// (`{"type": "LeakyReLU", "negative_slope": 0.01}`). A per-layer *list* (a
-/// distinct activation per layer) is not modeled and is captured as
-/// [`ActivationSpec::Unsupported`], which the runtime rejects with
+/// (`{"type": "LeakyReLU", "negative_slope": 0.01}`). A layer array's list of
+/// them, one per layer, is parsed into one of these per layer. A value that is
+/// neither a string nor such a dict is captured as
+/// [`ActivationSpec::Unsupported`], which building a [`crate::Model`] refuses with
 /// [`crate::Error::UnsupportedFeature`] rather than silently mis-running.
 ///
 /// `#[non_exhaustive]` so a new shape doesn't break downstream `match`es: give a
@@ -41,7 +43,9 @@ pub enum ActivationSpec {
         /// runtime applies NAM's default of `0.01`.
         negative_slope: Option<f32>,
     },
-    /// A shape this crate does not model (e.g. a per-layer activation list).
+    /// A value that is not one activation: neither a name nor a dict with a
+    /// `type`. A number, for instance, or a `null` or a list where a gated layer's
+    /// `secondary_activation` has to name one.
     Unsupported(serde_json::Value),
 }
 
@@ -1126,8 +1130,15 @@ pub struct LayerArrayConfig {
     /// This is the file's `secondary_activation` where NAM Core reads that key,
     /// which is for a layer that `gating_mode` gates, and `Named{"Sigmoid"}`
     /// everywhere else: for such a layer when the key is absent, for a layer with
-    /// no gate whatever the file holds there, and for every layer of a file that
-    /// uses the older `gated` key, where a gate is always a Sigmoid.
+    /// no gate whatever the file holds there, and for every layer of an array that
+    /// has no `gating_mode`, where the older `gated` key decides and a gate is
+    /// always a Sigmoid. (When an array has both keys, `gating_mode` is the one
+    /// that counts, as in NAM Core.)
+    ///
+    /// An element is [`ActivationSpec::Unsupported`] where a gated layer's value
+    /// is not one activation: a `null`, a number, or, under a single
+    /// `gating_mode`, a list, which is then repeated for every layer. Building a
+    /// [`crate::Model`] refuses such a file, as NAM Core does.
     pub secondary_activations: Vec<ActivationSpec>,
     /// Grouped-conv groups for the dilated conv.
     pub groups_input: usize,

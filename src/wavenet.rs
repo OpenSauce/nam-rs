@@ -19,7 +19,9 @@
 //! mono-output.
 
 use crate::error::Error;
-use crate::model::{GatingMode, LayerArrayConfig, ModelConfig, NamModel, WaveNetConfig};
+use crate::model::{
+    ActivationSpec, GatingMode, LayerArrayConfig, ModelConfig, NamModel, WaveNetConfig,
+};
 use crate::reader::Reader;
 
 mod activation;
@@ -1236,7 +1238,18 @@ fn build_array(r: &mut Reader, la: &LayerArrayConfig) -> Result<LayerArray, Erro
     for (i, &d) in la.dilations.iter().enumerate() {
         let k = la.kernel_sizes[i];
         let primary = Activation::from_spec(&la.activations[i])?;
-        let secondary = Activation::from_spec(&la.secondary_activations[i])?;
+        // A gate's activation, resolved only for a layer that has a gate. The
+        // parser puts the Sigmoid default on a layer without one, where NAM Core
+        // does not read the key; nothing runs it there.
+        let secondary = match (la.gating_modes[i], &la.secondary_activations[i]) {
+            (GatingMode::None, _) => Activation::Sigmoid,
+            (_, ActivationSpec::Unsupported(value)) => {
+                return Err(Error::UnsupportedFeature(format!(
+                    "secondary_activation: {value}"
+                )))
+            }
+            (_, spec) => Activation::from_spec(spec)?,
+        };
 
         // Per-layer weights, consumed in NAMCore `set_weights_` order.
         let conv_w = r.take(mid * la.channels * k / la.groups_input);

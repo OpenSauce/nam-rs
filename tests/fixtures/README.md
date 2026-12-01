@@ -68,6 +68,8 @@ These files pin nam-rs to the reference NAM WaveNet forward pass.
 | `a2_activations_gated.nam`, `a2_activations_blended.nam` | Self-generated (`make_activation_fixtures.py`): five-layer A2 WaveNets, GATED and BLENDED, with Hardtanh, Softsign, SiLU, Hardswish and Fasttanh each used once as a primary and once as a secondary activation. Inputs and NAM Core v0.6.0 oracle outputs are `input_a2_activations_*.json` and `expected_a2_activations_*.json`. |
 | `post_stack_head_hardswish.nam` | `post_stack_head.nam` with its head activation swapped from ReLU to Hardswish (`make_activation_fixtures.py`). |
 | `expected_post_stack_head_hardswish.json` | NAM Core v0.6.0 oracle output for it on `input_post_stack_head.json`. |
+| `expected_a2_gated_gate_tanh.json`, `expected_a2_gated_gate_tanh_sigmoid.json` | NAM Core v0.6.0 oracle output for `a2_gated.nam` with its `secondary_activation` replaced by `"Tanh"` and by `["Tanh", "Sigmoid"]` (`make_gate_activation_fixtures.py`). No model is committed for them: `tests/secondary_activation.rs` makes the same change to `a2_gated.nam`. |
+| `expected_a2_blended_gate_sigmoid.json`, `expected_a2_blended_gate_tanh_sigmoid.json` | The same for `a2_blended.nam`, with the key removed (so the gate is the default Sigmoid) and with `["Tanh", "Sigmoid"]`. |
 
 ## Activation fixtures
 
@@ -114,6 +116,29 @@ one peaks above 1, where a plain `1e-5` per sample is not the right bound.
 `tests/activations.rs` compares all eight models from the first sample, through
 `process_buffer` and through `process_sample`. The unit tests in
 `src/wavenet/activation.rs` read the curve fixtures directly.
+
+## Gate activation references
+
+`tests/secondary_activation.rs` holds where a layer array's `secondary_activation` is
+read and where it is ignored. It rewrites the gating keys of `a2_grouped.nam`,
+`a2_gated.nam` and `a2_blended.nam` and has to tell from the output which gate ran, so
+it needs NAM Core's output for each file under more than one gate.
+`make_gate_activation_fixtures.py` writes the four that the committed fixtures do not
+already give:
+
+```bash
+bash tests/oracle/build.sh          # build the oracle; re-run when oracle.cpp or the submodule changes
+python3 tests/fixtures/make_gate_activation_fixtures.py
+```
+
+Each file then has three: every gate a Sigmoid, every gate a Tanh, and a Tanh on the
+first layer with a Sigmoid on the second. `a2_gated.nam` as committed is the Sigmoid one
+and `a2_blended.nam` as committed is the Tanh one. The script checks that NAM Core's
+three outputs for a file are far enough apart to tell which gate ran: by an
+error-to-signal ratio of at least `1.7e-1` on the GATED file and `3.1e-6` on the BLENDED
+one, against a parity bound of `1e-10`. Only Sigmoid and Tanh are used because the
+BLENDED file cannot tell Tanh from ReLU: its gate inputs are small, and NAM Core's two
+outputs are `9.7e-11` apart.
 
 ## Linear fixtures
 
@@ -369,12 +394,13 @@ its sources and say to rebuild (see `tests/oracle/README.md`).
 The oracle-derived files are the ones written by `make_a2_synthetic_fixtures.py`,
 `make_conv_head_fixture.py`, `make_condition_dsp.py`, `make_condition_dsp_multi.py`,
 `make_post_stack_head.py`, `make_namcore_a2_fixture.py`, `make_linear_fixtures.py`,
-`make_sequential_fixtures.py`, `make_activation_fixtures.py`, `make_prewarm_fixtures.py`
-and `make_slimmable_wavenet_fixture.py`. Re-running all eleven (the Linear one, then the
-Sequential one, then the prewarm one: each reads the files of the one before; and the
-post-stack-head one before the activation one, and that before the prewarm one)
-regenerates every one of them and should leave the `.nam`, `input_*.json` and
-`prewarm_samples.json` files unchanged.
+`make_sequential_fixtures.py`, `make_activation_fixtures.py`,
+`make_gate_activation_fixtures.py`, `make_prewarm_fixtures.py` and
+`make_slimmable_wavenet_fixture.py`. Re-running all twelve (the Linear one, then the
+Sequential one, then the prewarm one: each reads the files of the one before; the
+post-stack-head one before the activation one, and that before the prewarm one; and the
+synthetic A2 one before the gate activation one) regenerates every one of them and
+should leave the `.nam`, `input_*.json` and `prewarm_samples.json` files unchanged.
 The `expected_output*.json` and `expected_slim_*.json` files come from torch
 (`gen_fixtures.py`, `make_slim_fixtures.py`) and are not touched by the oracle.
 

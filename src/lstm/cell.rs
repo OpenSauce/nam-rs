@@ -8,6 +8,7 @@
 //! weights and its state never feeds into the real units, so loops run in whole
 //! vectors and the output is unchanged.
 
+use crate::simd::madd;
 use crate::wavenet::{sigmoid, tanh};
 
 /// `f32` lanes in one vector register: 4 in NEON, 8 in AVX2.
@@ -47,7 +48,7 @@ fn project<const N: usize>(
     for (k, &x) in xh.iter().enumerate() {
         let col = &wt[k * stride + t..k * stride + t + N];
         for (a, &w) in acc.iter_mut().zip(col) {
-            *a += w * x;
+            *a = madd(*a, w, x);
         }
     }
     out.copy_from_slice(&acc);
@@ -246,7 +247,7 @@ mod tests {
         let gate = |g: usize| {
             let mut s = b[g];
             for (k, &v) in xh.iter().enumerate() {
-                s += w[g * row + k] * v;
+                s = madd(s, w[g * row + k], v);
             }
             s
         };

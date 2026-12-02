@@ -397,7 +397,13 @@
 //! the same bits. The LSTM stores its gate matrix transposed and pads its gates to
 //! whole vectors.
 //!
-//! Only the vectorized `tanh` and `sigmoid` change the result: by under `1e-6` on the
+//! The opt-in `neon-fma` feature is the one exception: on aarch64 it fuses the
+//! LSTM cell's, conv's and activation's multiply-add into NEON `fmla`. It is off
+//! by default and a no-op on other targets. It stays inside the parity bounds but
+//! is not bit-identical to the default build.
+//!
+//! In the default build, only the vectorized `tanh` and `sigmoid` change the result:
+//! by under `1e-6` on the
 //! fixture models driven at 0 dBFS, with the measured error against the reference
 //! unchanged. They need arithmetic that rounds every step to `f32`, which x87 does
 //! not give, so a 32-bit x86 build without SSE2 (an `i586-*` target) uses `std`'s
@@ -427,6 +433,7 @@ mod model;
 mod model_runtime;
 mod reader;
 mod sequential;
+mod simd;
 mod wavenet;
 
 pub use error::Error;

@@ -18,6 +18,8 @@
 //! 1x1 convolution has no history and reads the block in place. The block
 //! path is the lever behind `WaveNet::process_buffer`.
 
+use crate::simd::madd;
+
 /// Largest block the planar kernel processes in one call; `process_buffer` chunks
 /// longer inputs to this. Scratch is sized to it up front (off the audio thread).
 pub(super) const MAX_BLOCK: usize = 1024;
@@ -251,8 +253,11 @@ impl Conv1d {
                 let back = (self.kernel - 1 - k) * self.dilation;
                 for jl in 0..ipg {
                     // jl is the local (in-group) input index; jl*kernel+k walks taps.
-                    acc += self.weights[wo + jl * self.kernel + k]
-                        * src[(in_base + jl) * s + w - back];
+                    acc = madd(
+                        acc,
+                        self.weights[wo + jl * self.kernel + k],
+                        src[(in_base + jl) * s + w - back],
+                    );
                 }
             }
             out[o] = acc;
@@ -420,7 +425,7 @@ impl Conv1d {
                 for (oo, a) in acc.iter_mut().enumerate() {
                     let wt = weights[oo * row_len + jl * kernel + k];
                     for (sum, &x) in a.iter_mut().zip(column) {
-                        *sum += wt * x;
+                        *sum = madd(*sum, wt, x);
                     }
                 }
             }
@@ -690,7 +695,7 @@ mod tests {
                 let back = (kernel - 1 - k) * dilation;
                 for j in 0..in_ch {
                     let v = if t >= back { x(t - back, j) } else { 0.0 };
-                    acc += w[(o * in_ch + j) * kernel + k] * v;
+                    acc = madd(acc, w[(o * in_ch + j) * kernel + k], v);
                 }
             }
             acc

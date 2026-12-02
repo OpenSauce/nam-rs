@@ -95,6 +95,9 @@ pub(super) struct Conv1d {
 }
 
 /// Output channels one tile of the block kernel computes at once.
+///
+/// The group tail steps down through 2 and 1, so a 3-channel group still reuses
+/// its column across two outputs instead of falling back to one at a time.
 const TILE_OUT: usize = 4;
 /// Time steps one tile of the block kernel computes at once: two SSE
 /// registers per output in the portable build, two AVX registers in the AVX2
@@ -320,11 +323,16 @@ impl Conv1d {
         let opg = self.out_per_group;
         let mut o = 0;
         while o < self.out_ch {
-            // A tile never crosses a group, so all its outputs read the same inputs.
+            // A tile never crosses a group, so all its outputs read the same
+            // inputs. Step down through 4, 2 and 1 outputs so a group that is not
+            // a multiple of four still reuses its column across what remains.
             let group_end = (o / opg + 1) * opg;
             if o + TILE_OUT <= group_end {
                 self.tile::<TILE_OUT, T>(o, src, s, w, block_out, n);
                 o += TILE_OUT;
+            } else if o + 2 <= group_end {
+                self.tile::<2, T>(o, src, s, w, block_out, n);
+                o += 2;
             } else {
                 self.tile::<1, T>(o, src, s, w, block_out, n);
                 o += 1;
@@ -664,7 +672,12 @@ mod tests {
     /// a naive oracle that sums in the per-sample order, so bit for bit.
     #[test]
     fn history_survives_moving_to_the_front() {
-        let (in_ch, out_ch, kernel, dilation) = (3_usize, 5_usize, 3_usize, 300_usize);
+        for out_ch in [3_usize, 5] {
+            history_survives(3, out_ch, 3, 300);
+        }
+    }
+
+    fn history_survives(in_ch: usize, out_ch: usize, kernel: usize, dilation: usize) {
         let w: Vec<f32> = (0..out_ch * in_ch * kernel)
             .map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.1)
             .collect();
@@ -803,6 +816,7 @@ mod tests {
             (8, 1, 16, 1, 1),
             (6, 4, 2, 3, 2),
             (8, 8, 3, 5, 2), // grouped, full 4-output tiles in each group
+            (3, 3, 3, 1, 1), // 2 + 1 output tail
             (5, 7, 1, 1, 1),
         ];
         for (in_ch, out_ch, kernel, dilation, groups) in cases {

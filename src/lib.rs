@@ -380,8 +380,8 @@
 //! ## Performance
 //!
 //! Prefer [`Model::process_buffer`] to [`Model::process_sample`]. For a WaveNet the
-//! block path is many times faster; the [README] has measured figures. For an LSTM only
-//! the block path runs its AVX2 build.
+//! block path is many times faster; the [README] has measured figures. For an LSTM the
+//! block path runs its AVX2 build on x86-64; on aarch64 both paths run the same code.
 //!
 //! A Linear is convolved directly, in both paths: one multiply and one add per tap
 //! for every sample, vectorized, so the cost grows with the length of the response.

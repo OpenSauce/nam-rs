@@ -160,7 +160,10 @@ impl Lstm {
         }
     }
 
-    /// Process one mono sample. Allocation-free. [`Lstm::process_buffer`] is faster.
+    /// Process one mono sample. Allocation-free.
+    ///
+    /// [`Lstm::process_buffer`] is faster on x86-64 with AVX2; on aarch64 both
+    /// paths run the same code.
     pub fn process_sample(&mut self, x: f32) -> f32 {
         self.step(x)
     }

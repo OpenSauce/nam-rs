@@ -152,8 +152,14 @@ From `cargo bench`, standard-size fixture models, one core of an AMD Ryzen 7 580
 
 - WaveNet: about 0.9 µs/sample through `process_buffer`, 23× real time at 48 kHz. That
   is around 16× faster than the per-sample path, so prefer whole blocks.
-- LSTM: recurrent, so one step per sample on either path, but `process_buffer` is the
-  faster one: it adds an AVX2 build to the vectorized cell both paths share.
+- LSTM: recurrent, so one step per sample on either path. On x86-64 with AVX2
+  `process_buffer` adds an AVX2 build to the vectorized cell; on aarch64 the two
+  paths run the same code.
+
+On aarch64, enabling the opt-in `neon-fma` Cargo feature fuses the LSTM, conv and
+activation multiply-add into NEON `fmla`. It is off by default and is a no-op on
+other targets; it changes rounding, so it is not bit-identical to the default
+build, but stays within the parity bounds.
 
 Numbers vary with CPU and model size, so run `cargo bench` on your own target. The
 [crate docs](https://docs.rs/nam-rs) describe how the block path gets there.

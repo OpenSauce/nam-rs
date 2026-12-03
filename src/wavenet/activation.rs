@@ -4,6 +4,8 @@
 //! `layer.rs` (the post-conv activation) and `gating.rs` (primary/secondary).
 
 use crate::error::Error;
+#[cfg(not(all(target_arch = "x86", not(target_feature = "sse2"))))]
+use crate::simd::madd;
 
 /// The coefficients of NAM Core's `fast_tanh` (`NAM/activations.h`), which is what
 /// a file means by `Fasttanh`: see [`fasttanh`]. NAM Core writes them to 15
@@ -205,16 +207,19 @@ fn exp_parts(y: f32) -> (f32, f32) {
     let y = y.clamp(-80.0, 80.0);
     let shifted = y * LOG2_E + ROUND;
     let n = shifted - ROUND;
+    #[cfg(all(target_arch = "aarch64", feature = "neon-fma"))]
+    let r = madd(madd(y, -n, LN2_HI), -n, LN2_LO);
+    #[cfg(not(all(target_arch = "aarch64", feature = "neon-fma")))]
     let r = (y - n * LN2_HI) - n * LN2_LO;
     let n_bits = shifted.to_bits().wrapping_sub(ROUND.to_bits());
     let s = f32::from_bits(n_bits.wrapping_add(127) << 23);
     let mut p = 1.0 / 5040.0;
-    p = p * r + 1.0 / 720.0;
-    p = p * r + 1.0 / 120.0;
-    p = p * r + 1.0 / 24.0;
-    p = p * r + 1.0 / 6.0;
-    p = p * r + 0.5;
-    p = p * r + 1.0;
+    p = madd(1.0 / 720.0, p, r);
+    p = madd(1.0 / 120.0, p, r);
+    p = madd(1.0 / 24.0, p, r);
+    p = madd(1.0 / 6.0, p, r);
+    p = madd(0.5, p, r);
+    p = madd(1.0, p, r);
     (s, p * r)
 }
 
@@ -231,7 +236,7 @@ pub(crate) fn tanh(x: f32) -> f32 {
     let a = x.abs();
     let a = if a > 9.0 { 9.0 } else { a };
     let (s, p) = exp_parts(2.0 * a);
-    let expm1 = (s - 1.0) + s * p;
+    let expm1 = madd(s - 1.0, s, p);
     (expm1 / (expm1 + 2.0)).copysign(x)
 }
 
@@ -244,7 +249,7 @@ pub(crate) fn tanh(x: f32) -> f32 {
 #[inline(always)]
 pub(crate) fn sigmoid(x: f32) -> f32 {
     let (s, p) = exp_parts(-x);
-    1.0 / (1.0 + (s + s * p))
+    1.0 / (1.0 + madd(s, s, p))
 }
 
 /// `tanh` where the arithmetic is x87, which the fast one cannot be built on

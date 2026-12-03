@@ -56,6 +56,11 @@ jobs:
       - name: Test
         run: cargo test --all-targets
 
+      # The opt-in feature changes rounding; this is the only step that
+      # compiles it.
+      - name: Test (release, neon-fma)
+        run: cargo test --release --features neon-fma --all-targets
+
       - name: Doc tests
         run: cargo test --doc
 

@@ -8,14 +8,51 @@
 //! weights and its state never feeds into the real units, so loops run in whole
 //! vectors and the output is unchanged.
 
+use crate::simd::madd;
 use crate::wavenet::{sigmoid, tanh};
 
-/// One AVX2 register of `f32`.
+/// `f32` lanes in one vector register: 4 in NEON, 8 in AVX2.
+#[cfg(target_arch = "aarch64")]
+const LANES: usize = 4;
+#[cfg(not(target_arch = "aarch64"))]
 const LANES: usize = 8;
-/// Gates per register-held block of the matrix product.
+
+/// Gates per register-held block of the matrix product: four vectors.
+///
+/// The tail is handled separately, so this does not have to divide `4 * padded`.
+/// On aarch64 it is eight NEON registers; on x86-64, four AVX2 registers.
 const TILE: usize = 32;
-// Padded gates split into whole tiles.
-const _: () = assert!((4 * LANES) % TILE == 0);
+
+// A tile is a whole number of vectors.
+const _: () = assert!(TILE % LANES == 0);
+// `4 * padded` is a multiple of 16 (four lanes) or 32 (eight lanes), and TILE is
+// 32, so the tail after whole tiles is 0 or 16.
+const _: () = assert!(LANES == 4 || LANES == 8);
+
+/// One `N`-gate tile of `W · xh + b`, written to `out`.
+///
+/// The accumulators stay in registers across every column, and each gate keeps
+/// its order of operations, so the tile width does not change the bits.
+#[inline(always)]
+fn project<const N: usize>(
+    out: &mut [f32],
+    b: &[f32],
+    wt: &[f32],
+    xh: &[f32],
+    stride: usize,
+    t: usize,
+) {
+    debug_assert_eq!(out.len(), N);
+    let mut acc = [0.0f32; N];
+    acc.copy_from_slice(&b[t..t + N]);
+    for (k, &x) in xh.iter().enumerate() {
+        let col = &wt[k * stride + t..k * stride + t + N];
+        for (a, &w) in acc.iter_mut().zip(col) {
+            *a = madd(*a, w, x);
+        }
+    }
+    out.copy_from_slice(&acc);
+}
 
 #[derive(Debug)]
 pub(crate) struct LstmCell {
@@ -102,19 +139,19 @@ impl LstmCell {
         self.xh[..self.input_size].copy_from_slice(x);
         self.xh[self.input_size..].copy_from_slice(&self.h[..real]);
 
-        // gates = W · xh + b, TILE gates in registers at a time; same order per gate.
+        // gates = W · xh + b in TILE-gate tiles, plus a 16-gate tail.
+        let b = &self.b;
+        let wt = &self.wt;
         let gates = &mut self.gates[..4 * h];
         let xh = &self.xh[..row];
-        for (t, out) in gates.chunks_exact_mut(TILE).enumerate() {
-            let mut acc = [0.0f32; TILE];
-            acc.copy_from_slice(&self.b[t * TILE..(t + 1) * TILE]);
-            for (k, &x) in xh.iter().enumerate() {
-                let col = &self.wt[k * 4 * h + t * TILE..k * 4 * h + (t + 1) * TILE];
-                for (a, &w) in acc.iter_mut().zip(col) {
-                    *a += w * x;
-                }
-            }
-            out.copy_from_slice(&acc);
+        let split = gates.len() - gates.len() % TILE;
+        let (full, tail) = gates.split_at_mut(split);
+        for (t, out) in full.chunks_exact_mut(TILE).enumerate() {
+            project::<TILE>(out, b, wt, xh, 4 * h, t * TILE);
+        }
+        if !tail.is_empty() {
+            debug_assert_eq!(tail.len(), 16);
+            project::<16>(tail, b, wt, xh, 4 * h, split);
         }
 
         // Gate order i, f, g, o; activations over whole slices, so they vectorize.
@@ -210,7 +247,7 @@ mod tests {
         let gate = |g: usize| {
             let mut s = b[g];
             for (k, &v) in xh.iter().enumerate() {
-                s += w[g * row + k] * v;
+                s = madd(s, w[g * row + k], v);
             }
             s
         };

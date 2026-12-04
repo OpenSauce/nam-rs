@@ -381,7 +381,8 @@
 //!
 //! Prefer [`Model::process_buffer`] to [`Model::process_sample`]. For a WaveNet the
 //! block path is many times faster; the [README] has measured figures. For an LSTM the
-//! block path runs its AVX2 build on x86-64; on aarch64 both paths run the same code.
+//! block path runs its AVX2 build on x86-64; on aarch64, and under `x86-fma` on an FMA
+//! CPU, both paths run the same code.
 //!
 //! A Linear is convolved directly, in both paths: one multiply and one add per tap
 //! for every sample, vectorized, so the cost grows with the length of the response.
@@ -393,14 +394,24 @@
 //! output channels by eight time steps at a time in registers, sixteen with AVX2 or on
 //! aarch64, so every tap is read straight out of the history. On an x86-64 CPU with
 //! AVX2 the conv tiles, the activations, the gating and the LSTM's block loop dispatch
-//! at run time to a build compiled for AVX2; every tile width and both builds produce
-//! the same bits. The LSTM stores its gate matrix transposed and pads its gates to
+//! at run time to a build compiled for AVX2; every tile width and the portable and
+//! AVX2 builds produce the same bits. The LSTM stores its gate matrix transposed and pads its gates to
 //! whole vectors.
 //!
-//! The opt-in `neon-fma` feature is the one exception: on aarch64 it fuses the
-//! LSTM cell's, conv's and activation's multiply-add into NEON `fmla`. It is off
-//! by default and a no-op on other targets. It stays inside the parity bounds but
-//! is not bit-identical to the default build.
+//! The opt-in `neon-fma` and `x86-fma` features are the only exception. On aarch64
+//! `neon-fma` fuses the multiply-add into NEON `fmla`. On x86-64 `x86-fma` fuses the
+//! same sites, except the `exp` range reduction, through `+fma` builds of the AVX2
+//! kernels and of the per-sample conv, gating and LSTM kernels, dispatched at run
+//! time on a CPU with both AVX2 and FMA. Both are off by default and a no-op on other
+//! targets. Both change rounding: they stay inside the parity bounds of the design
+//! contract but are not bit-identical to the default build.
+//!
+//! On a CPU without AVX2 and FMA, an `x86-fma` build runs the default build's
+//! unfused kernels and gives its bits, at its speed. So `x86-fma` is safe to ship to
+//! any x86-64 CPU. Each kernel is generic over its multiply-add, fused or unfused, so
+//! one body compiles to every build. Even on an FMA CPU, a WaveNet `process_sample`
+//! is ~6% slower under `x86-fma` than in the default build, a known cost of the feature: its per-sample conv
+//! and gating calls each dispatch into a `+fma` build the caller cannot inline.
 //!
 //! In the default build, only the vectorized `tanh` and `sigmoid` change the result:
 //! by under `1e-6` on the

@@ -12,6 +12,7 @@
 
 use super::activation::Activation;
 use crate::model::GatingMode;
+use crate::simd::{Madd, Native};
 
 /// Configurable activation gating over a layer's pre-activation buffer `z`.
 #[derive(Debug, Clone)]
@@ -61,25 +62,51 @@ impl Gating {
 
     /// Per-sample gating. `z` has [`Self::input_rows`] elements; `out` has
     /// `bottleneck`. See the module docs for the formulas.
+    ///
+    /// On x86-64 an `x86-fma` build dispatches to [`Self::process_sample_fma`]
+    /// wherever the block path runs fused.
     pub(super) fn process_sample(&self, z: &[f32], out: &mut [f32]) {
+        #[cfg(all(target_arch = "x86_64", feature = "x86-fma"))]
+        if super::fused_available() {
+            // SAFETY: the CPU reports AVX2 and FMA.
+            unsafe { self.process_sample_fma(z, out) };
+            return;
+        }
+        self.process_sample_with::<Native>(z, out);
+    }
+
+    /// [`Self::process_sample`] compiled with FMA enabled.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support FMA.
+    #[cfg(all(target_arch = "x86_64", feature = "x86-fma"))]
+    #[target_feature(enable = "fma")]
+    unsafe fn process_sample_fma(&self, z: &[f32], out: &mut [f32]) {
+        self.process_sample_with::<crate::simd::Fused>(z, out);
+    }
+
+    /// The body of [`Self::process_sample`], inlined into each build.
+    #[inline(always)]
+    fn process_sample_with<M: Madd>(&self, z: &[f32], out: &mut [f32]) {
         let bn = self.bottleneck;
         match self.mode {
             GatingMode::None => {
                 for c in 0..bn {
-                    out[c] = self.primary.apply(z[c]);
+                    out[c] = self.primary.apply::<M>(z[c]);
                 }
             }
             GatingMode::Gated => {
                 for c in 0..bn {
-                    let v = self.primary.apply(z[c]);
-                    let s = self.secondary.apply(z[c + bn]);
+                    let v = self.primary.apply::<M>(z[c]);
+                    let s = self.secondary.apply::<M>(z[c + bn]);
                     out[c] = v * s;
                 }
             }
             GatingMode::Blended => {
                 for c in 0..bn {
-                    let alpha = self.secondary.apply(z[c + bn]);
-                    let v = self.primary.apply(z[c]);
+                    let alpha = self.secondary.apply::<M>(z[c + bn]);
+                    let v = self.primary.apply::<M>(z[c]);
                     out[c] = alpha * v + (1.0 - alpha) * z[c];
                 }
             }
@@ -90,12 +117,20 @@ impl Gating {
     /// `out` is `bottleneck·n`, `[row][t]`, `n ≤ MAX_BLOCK`. Allocation-free.
     pub(super) fn process_block(&self, z: &[f32], out: &mut [f32], n: usize) {
         #[cfg(target_arch = "x86_64")]
-        if super::avx2_available() {
-            // SAFETY: the CPU reports AVX2.
-            unsafe { self.process_block_avx2(z, out, n) };
-            return;
+        {
+            #[cfg(feature = "x86-fma")]
+            if super::fused_available() {
+                // SAFETY: the CPU reports AVX2 and FMA.
+                unsafe { self.process_block_avx2_fma(z, out, n) };
+                return;
+            }
+            if super::avx2_available() {
+                // SAFETY: the CPU reports AVX2.
+                unsafe { self.process_block_avx2(z, out, n) };
+                return;
+            }
         }
-        self.process_block_with(z, out, n);
+        self.process_block_with::<Native>(z, out, n);
     }
 
     /// [`Self::process_block`] compiled with AVX2 enabled; the same bits.
@@ -106,7 +141,18 @@ impl Gating {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn process_block_avx2(&self, z: &[f32], out: &mut [f32], n: usize) {
-        self.process_block_with(z, out, n);
+        self.process_block_with::<crate::simd::Unfused>(z, out, n);
+    }
+
+    /// [`Self::process_block`] compiled with AVX2 and FMA enabled, fused.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX2 and FMA.
+    #[cfg(all(target_arch = "x86_64", feature = "x86-fma"))]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn process_block_avx2_fma(&self, z: &[f32], out: &mut [f32], n: usize) {
+        self.process_block_with::<crate::simd::Fused>(z, out, n);
     }
 
     /// The body of [`Self::process_block`]. Each row runs in passes with its
@@ -114,21 +160,21 @@ impl Gating {
     /// sees the operations of [`Self::process_sample`], so the result is
     /// bit-identical.
     #[inline(always)]
-    fn process_block_with(&self, z: &[f32], out: &mut [f32], n: usize) {
+    fn process_block_with<M: Madd>(&self, z: &[f32], out: &mut [f32], n: usize) {
         let bn = self.bottleneck;
         match self.mode {
             GatingMode::None => {
                 self.primary
-                    .apply_slice_into(&z[..bn * n], &mut out[..bn * n]);
+                    .apply_slice_into::<M>(&z[..bn * n], &mut out[..bn * n]);
             }
             GatingMode::Gated => {
                 for c in 0..bn {
                     let (vrow, grow) = (c * n, (c + bn) * n);
                     let row = &mut out[c * n..c * n + n];
                     row.copy_from_slice(&z[vrow..vrow + n]);
-                    self.primary.apply_slice_with(row);
+                    self.primary.apply_slice_with::<M>(row);
                     self.secondary
-                        .for_each_applied(&z[grow..grow + n], |t, s| row[t] *= s);
+                        .for_each_applied::<M>(&z[grow..grow + n], |t, s| row[t] *= s);
                 }
             }
             GatingMode::Blended => {
@@ -137,9 +183,9 @@ impl Gating {
                     let raw = &z[vrow..vrow + n];
                     let row = &mut out[c * n..c * n + n];
                     row.copy_from_slice(raw);
-                    self.primary.apply_slice_with(row);
+                    self.primary.apply_slice_with::<M>(row);
                     self.secondary
-                        .for_each_applied(&z[grow..grow + n], |t, alpha| {
+                        .for_each_applied::<M>(&z[grow..grow + n], |t, alpha| {
                             row[t] = alpha * row[t] + (1.0 - alpha) * raw[t];
                         });
                 }
@@ -356,22 +402,29 @@ mod tests {
                     let z: Vec<f32> = (0..in_rows * n)
                         .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.17)
                         .collect();
+                    // `want` through the dispatching per-sample entry point, which
+                    // under `x86-fma` on an FMA CPU is fused; `want_native` through
+                    // the portable arithmetic, which the portable block path uses.
                     let mut want = vec![0.0_f32; bn * n];
+                    let mut want_native = vec![0.0_f32; bn * n];
                     for t in 0..n {
                         let zc: Vec<f32> = (0..in_rows).map(|r| z[r * n + t]).collect();
                         let mut oc = vec![0.0_f32; bn];
                         g.process_sample(&zc, &mut oc);
+                        let mut on = vec![0.0_f32; bn];
+                        g.process_sample_with::<Native>(&zc, &mut on);
                         for c in 0..bn {
                             want[c * n + t] = oc[c];
+                            want_native[c * n + t] = on[c];
                         }
                     }
                     let mut portable = vec![0.0_f32; bn * n];
-                    g.process_block_with(&z, &mut portable, n);
+                    g.process_block_with::<Native>(&z, &mut portable, n);
                     let mut dispatched = vec![0.0_f32; bn * n];
                     g.process_block(&z, &mut dispatched, n);
                     for i in 0..bn * n {
                         let label = format!("{mode:?} {primary:?}/{secondary:?} idx{i}");
-                        assert_eq!(portable[i].to_bits(), want[i].to_bits(), "{label}");
+                        assert_eq!(portable[i].to_bits(), want_native[i].to_bits(), "{label}");
                         assert_eq!(dispatched[i].to_bits(), want[i].to_bits(), "{label}");
                     }
                 }

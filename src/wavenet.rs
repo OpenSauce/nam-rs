@@ -26,8 +26,10 @@ use crate::reader::Reader;
 
 mod activation;
 pub(crate) use activation::{sigmoid, tanh};
+#[cfg(all(target_arch = "x86_64", feature = "x86-fma"))]
+pub(crate) use conv::fused_available;
 #[cfg(target_arch = "x86_64")]
-pub(crate) use conv::avx2_available;
+pub(crate) use conv::{avx2_available, Build};
 mod array;
 mod conv;
 mod film;

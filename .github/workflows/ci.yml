@@ -30,8 +30,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Clippy (x86-fma)
-        run: cargo clippy --all-targets --features x86-fma -- -D warnings
+      - name: Clippy (fma)
+        run: cargo clippy --all-targets --features fma -- -D warnings
 
       - name: Test
         run: cargo test --all-targets
@@ -39,12 +39,28 @@ jobs:
       # The debug step is for the real-time-safety guard: `assert_no_alloc` is
       # live only in debug, so it runs `rt_safety` over the fused hot paths. The
       # release step runs the parity tests against the optimised codegen that
-      # ships, since `x86-fma` changes rounding.
-      - name: Test (debug, x86-fma, rt_safety)
-        run: cargo test --features x86-fma --test rt_safety
+      # ships, since `fma` changes rounding.
+      #
+      # On x86-64 the fused builds are chosen at run time, and on a CPU that
+      # lacks AVX2 or FMA these steps would pass without running them.
+      # `NAM_RS_REQUIRE_FMA` makes a test fail on such a runner instead.
+      - name: Test (debug, fma, rt_safety)
+        run: cargo test --features fma --test rt_safety
+        env:
+          NAM_RS_REQUIRE_FMA: "1"
 
-      - name: Test (release, x86-fma)
-        run: cargo test --release --features x86-fma --all-targets
+      - name: Test (release, fma)
+        run: cargo test --release --features fma --all-targets
+        env:
+          NAM_RS_REQUIRE_FMA: "1"
+
+      # `--cfg nam_rs_no_fma` makes an `fma` build act as on a CPU without FMA,
+      # where it runs the default build's kernels. This is the only step that
+      # runs that fallback.
+      - name: Test (release, fma, no FMA on the CPU)
+        run: cargo test --release --features fma --all-targets
+        env:
+          RUSTFLAGS: --cfg nam_rs_no_fma -D warnings
 
       - name: Doc tests
         run: cargo test --doc
@@ -72,17 +88,18 @@ jobs:
       - name: Test
         run: cargo test --all-targets
 
-      # The `neon-fma` code is gated to aarch64, so it is linted here.
-      - name: Clippy (neon-fma)
-        run: cargo clippy --all-targets --features neon-fma -- -D warnings
+      # On aarch64 `fma` compiles different code from x86-64's, so it is linted
+      # here too.
+      - name: Clippy (fma)
+        run: cargo clippy --all-targets --features fma -- -D warnings
 
-      # As for `x86-fma`: debug for the real-time-safety guard, release for
-      # parity on the codegen that ships.
-      - name: Test (debug, neon-fma, rt_safety)
-        run: cargo test --features neon-fma --test rt_safety
+      # As on x86-64: debug for the real-time-safety guard, release for parity
+      # on the codegen that ships.
+      - name: Test (debug, fma, rt_safety)
+        run: cargo test --features fma --test rt_safety
 
-      - name: Test (release, neon-fma)
-        run: cargo test --release --features neon-fma --all-targets
+      - name: Test (release, fma)
+        run: cargo test --release --features fma --all-targets
 
       - name: Doc tests
         run: cargo test --doc
@@ -106,3 +123,6 @@ jobs:
 
       - name: Check
         run: cargo check --locked
+
+      - name: Check (fma)
+        run: cargo check --locked --features fma

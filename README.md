@@ -156,14 +156,10 @@ From `cargo bench`, standard-size fixture models, one core of an AMD Ryzen 7 580
   `process_buffer` adds an AVX2 build to the vectorized cell; on aarch64 the two
   paths run the same code.
 
-On aarch64, enabling the opt-in `neon-fma` Cargo feature fuses the LSTM, conv and
-activation multiply-add into NEON `fmla`. On x86-64, `x86-fma` fuses the same sites,
-except the `exp` range reduction, through `+fma` builds of the AVX2 kernels and of the
-per-sample conv, gating and LSTM kernels. Both are off by default and a no-op on other
-targets; they change rounding, so they are not bit-identical to the default build, but
-stay within the parity bounds. On a CPU without AVX2 and FMA, an `x86-fma` build runs
-the default build's code, at its speed. Even with FMA, a WaveNet `process_sample` is ~6%
-slower under `x86-fma` than in the default build.
+The opt-in `fma` Cargo feature fuses the multiply-add on aarch64, and on x86-64 CPUs
+with AVX2 and FMA. It is off by default and a no-op on other targets; it changes
+rounding, so it is not bit-identical to the default build, but stays within the parity
+bounds. The [crate docs](https://docs.rs/nam-rs) say what it fuses on each target.
 
 Numbers vary with CPU and model size, so run `cargo bench` on your own target. The
 [crate docs](https://docs.rs/nam-rs) describe how the block path gets there.

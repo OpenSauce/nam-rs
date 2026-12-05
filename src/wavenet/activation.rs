@@ -92,13 +92,13 @@ impl Activation {
 
     /// [`Self::apply`] over a slice. The match is outside the loop, so the
     /// loop vectorizes. On an x86-64 CPU with AVX2 it runs the AVX2 build, which
-    /// gives the portable bits; under `x86-fma` on a CPU with AVX2 and FMA, the
+    /// gives the portable bits; under `fma` on a CPU with AVX2 and FMA, the
     /// fused build instead.
     pub(super) fn apply_slice(self, xs: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
         {
-            #[cfg(feature = "x86-fma")]
-            if super::fused_available() {
+            #[cfg(feature = "fma")]
+            if crate::simd::fused_available() {
                 // SAFETY: the CPU reports AVX2 and FMA.
                 unsafe { self.apply_slice_avx2_fma(xs) };
                 return;
@@ -128,7 +128,7 @@ impl Activation {
     /// # Safety
     ///
     /// The CPU must support AVX2 and FMA.
-    #[cfg(all(target_arch = "x86_64", feature = "x86-fma"))]
+    #[cfg(all(target_arch = "x86_64", feature = "fma"))]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn apply_slice_avx2_fma(self, xs: &mut [f32]) {
         self.apply_slice_with::<crate::simd::Fused>(xs);
@@ -235,12 +235,9 @@ fn exp_parts<M: Madd>(y: f32) -> (f32, f32) {
     let y = y.clamp(-80.0, 80.0);
     let shifted = y * LOG2_E + ROUND;
     let n = shifted - ROUND;
-    // The Cody–Waite reduction is fused only under `neon-fma`; under `x86-fma`
-    // it is left unfused.
-    #[cfg(all(target_arch = "aarch64", feature = "neon-fma"))]
+    // The Cody–Waite reduction, `(y - n * LN2_HI) - n * LN2_LO`: negating `n` is
+    // exact, so unfused this is that expression bit for bit.
     let r = M::madd(M::madd(y, -n, LN2_HI), -n, LN2_LO);
-    #[cfg(not(all(target_arch = "aarch64", feature = "neon-fma")))]
-    let r = (y - n * LN2_HI) - n * LN2_LO;
     let n_bits = shifted.to_bits().wrapping_sub(ROUND.to_bits());
     let s = f32::from_bits(n_bits.wrapping_add(127) << 23);
     let mut p = 1.0 / 5040.0;
@@ -486,23 +483,39 @@ mod tests {
     }
 
     /// The largest error of `tanh` and `sigmoid` against the f64 functions,
-    /// over every 1e-4 step of `[-12, 12]`. libm's own `tanhf` is about 1e-7
-    /// off.
+    /// over every 1e-4 step of `[-12, 12]`: in the portable arithmetic, and in
+    /// the arithmetic the dispatched kernels use on this CPU, which under `fma`
+    /// is fused. libm's own `tanhf` is about 1e-7 off.
     #[test]
     fn fast_tanh_and_sigmoid_stay_close_to_f64() {
-        let (mut tanh_err, mut sigmoid_err) = (0.0_f64, 0.0_f64);
+        // [tanh, sigmoid] by [portable, dispatched].
+        let mut errs = [[0.0_f64; 2]; 2];
         for step in -120_000..=120_000 {
             let x = step as f32 * 1e-4;
             let xf = x as f64;
-            tanh_err = tanh_err.max((tanh::<Native>(x) as f64 - xf.tanh()).abs());
-            sigmoid_err =
-                sigmoid_err.max((sigmoid::<Native>(x) as f64 - 1.0 / (1.0 + (-xf).exp())).abs());
+            let want = [xf.tanh(), 1.0 / (1.0 + (-xf).exp())];
+            let got = [
+                [tanh::<Native>(x), apply_as_dispatched(Activation::Tanh, x)],
+                [
+                    sigmoid::<Native>(x),
+                    apply_as_dispatched(Activation::Sigmoid, x),
+                ],
+            ];
+            for f in 0..2 {
+                for arithmetic in 0..2 {
+                    let err = (got[f][arithmetic] as f64 - want[f]).abs();
+                    errs[f][arithmetic] = errs[f][arithmetic].max(err);
+                }
+            }
         }
-        assert!(tanh_err < APPROX_ERROR_BOUND, "tanh error {tanh_err:e}");
-        assert!(
-            sigmoid_err < APPROX_ERROR_BOUND,
-            "sigmoid error {sigmoid_err:e}"
-        );
+        for (name, by_arithmetic) in ["tanh", "sigmoid"].iter().zip(errs) {
+            for (arithmetic, err) in ["portable", "dispatched"].iter().zip(by_arithmetic) {
+                assert!(
+                    err < APPROX_ERROR_BOUND,
+                    "{arithmetic} {name} error {err:e}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -528,8 +541,8 @@ mod tests {
     /// Outside a `+fma` build `Fused` is a correctly rounded `fmaf` call, so the
     /// same bits as the fused kernel.
     fn apply_as_dispatched(act: Activation, x: f32) -> f32 {
-        #[cfg(all(target_arch = "x86_64", feature = "x86-fma"))]
-        if super::super::fused_available() {
+        #[cfg(all(target_arch = "x86_64", feature = "fma"))]
+        if crate::simd::fused_available() {
             return act.apply::<crate::simd::Fused>(x);
         }
         act.apply::<Native>(x)

@@ -13,8 +13,33 @@ use crate::error::Error;
 use crate::model::{LstmConfig, ModelConfig, NamModel, DEFAULT_SAMPLE_RATE};
 use crate::reader::Reader;
 use crate::simd::{Madd, Native};
+
+/// Which compiled build of the LSTM to run on x86-64.
 #[cfg(target_arch = "x86_64")]
-use crate::wavenet::Build;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Build {
+    /// The portable build, unfused.
+    Portable,
+    /// The AVX2 build, unfused: the same bits as `Portable`.
+    Avx2,
+    /// The AVX2 and FMA build, fused. Chosen only under `fma`.
+    Fused,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Build {
+    /// The best build this CPU can run with the enabled features: `Fused` needs
+    /// `fma`, and `--cfg nam_rs_no_fma` rules it out.
+    fn detect() -> Self {
+        if crate::simd::fused_available() {
+            Self::Fused
+        } else if crate::wavenet::avx2_available() {
+            Self::Avx2
+        } else {
+            Self::Portable
+        }
+    }
+}
 
 /// A ready-to-run LSTM, all scratch pre-allocated in [`Lstm::new`].
 #[derive(Debug)]
@@ -39,7 +64,9 @@ pub struct Lstm {
     /// Whether [`Lstm::capture_settled`] has run, i.e. whether there is a settled
     /// state for [`Lstm::restore_settled`] to copy back.
     settled_captured: bool,
-    /// The builds this model may run; tests lower it to compare the builds.
+    /// The builds this model may run. Set from the CPU when the model is built;
+    /// tests lower it to compare the builds. Each entry point checks the CPU
+    /// again before it trusts it.
     #[cfg(target_arch = "x86_64")]
     kernel_build: Build,
 }
@@ -138,8 +165,8 @@ impl Lstm {
     pub fn process_buffer(&mut self, io: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
         match self.kernel_build {
-            #[cfg(feature = "x86-fma")]
-            Build::Fused if crate::wavenet::fused_available() => {
+            #[cfg(feature = "fma")]
+            Build::Fused if crate::simd::fused_available() => {
                 // SAFETY: the CPU reports AVX2 and FMA.
                 unsafe { self.process_buffer_avx2_fma(io) };
                 return;
@@ -170,7 +197,7 @@ impl Lstm {
     /// # Safety
     ///
     /// The CPU must support AVX2 and FMA.
-    #[cfg(all(target_arch = "x86_64", feature = "x86-fma"))]
+    #[cfg(all(target_arch = "x86_64", feature = "fma"))]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn process_buffer_avx2_fma(&mut self, io: &mut [f32]) {
         self.process_buffer_with::<crate::simd::Fused>(io);
@@ -185,24 +212,25 @@ impl Lstm {
 
     /// Process one mono sample. Allocation-free.
     ///
-    /// [`Lstm::process_buffer`] is faster on x86-64 with AVX2; on aarch64, and
-    /// under `x86-fma` on an FMA CPU, both paths run the same code. The output is
-    /// bit-identical to [`Lstm::process_buffer`].
+    /// [`Lstm::process_buffer`] is faster on x86-64 with AVX2; on aarch64 both
+    /// paths run the same code. The output is bit-identical to
+    /// [`Lstm::process_buffer`].
     pub fn process_sample(&mut self, x: f32) -> f32 {
-        #[cfg(all(target_arch = "x86_64", feature = "x86-fma"))]
-        if self.kernel_build == Build::Fused && crate::wavenet::fused_available() {
+        #[cfg(all(target_arch = "x86_64", feature = "fma"))]
+        if self.kernel_build == Build::Fused && crate::simd::fused_available() {
             // SAFETY: the CPU reports AVX2 and FMA.
             return unsafe { self.process_sample_fma(x) };
         }
         self.step::<Native>(x)
     }
 
-    /// [`Self::process_sample`] compiled with FMA enabled.
+    /// [`Self::process_sample`] compiled with FMA enabled, fused: the bits of
+    /// [`Self::process_buffer_avx2_fma`].
     ///
     /// # Safety
     ///
     /// The CPU must support FMA.
-    #[cfg(all(target_arch = "x86_64", feature = "x86-fma"))]
+    #[cfg(all(target_arch = "x86_64", feature = "fma"))]
     #[target_feature(enable = "fma")]
     unsafe fn process_sample_fma(&mut self, x: f32) -> f32 {
         self.step::<crate::simd::Fused>(x)

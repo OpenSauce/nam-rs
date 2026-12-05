@@ -18,7 +18,7 @@
 //! 1x1 convolution has no history and reads the block in place. The block
 //! path is the lever behind `WaveNet::process_buffer`.
 
-use crate::simd::{Madd, Native};
+use crate::simd::madd;
 
 /// Largest block the planar kernel processes in one call; `process_buffer` chunks
 /// longer inputs to this. Scratch is sized to it up front (off the audio thread).
@@ -89,40 +89,11 @@ pub(super) struct Conv1d {
     /// [`Conv1d::capture_settled`] once the model has been prewarmed. Empty until
     /// then, and always empty for a 1x1 convolution.
     settled: Vec<f32>,
-    /// The builds this conv may run. Set from the CPU when the conv is built;
-    /// tests lower it to compare the builds. Each kernel checks the CPU again
-    /// before it trusts it. Only the conv and the LSTM keep one, because only
-    /// their tests force a build; gating and activations check the CPU each call,
-    /// which `Build::detect` agrees with.
+    /// Run the AVX2 build of the block kernel. Set from [`avx2_available`]
+    /// when the conv is built; tests clear it to compare the two builds. The
+    /// kernel checks the CPU again before it trusts it.
     #[cfg(target_arch = "x86_64")]
-    kernel_build: Build,
-}
-
-/// Which compiled build of a kernel to run on x86-64.
-#[cfg(target_arch = "x86_64")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Build {
-    /// The portable build, unfused.
-    Portable,
-    /// The AVX2 build, unfused: the same bits as `Portable`.
-    Avx2,
-    /// The AVX2 and FMA build, fused. Chosen only under `x86-fma`.
-    Fused,
-}
-
-#[cfg(target_arch = "x86_64")]
-impl Build {
-    /// The best build this CPU can run with the enabled features: `Fused` needs
-    /// `x86-fma`, and `--cfg nam_rs_no_fma` rules it out.
-    pub(crate) fn detect() -> Self {
-        if fused_available() {
-            Self::Fused
-        } else if avx2_available() {
-            Self::Avx2
-        } else {
-            Self::Portable
-        }
-    }
+    avx2: bool,
 }
 
 /// Output channels one tile of the block kernel computes at once.
@@ -143,35 +114,17 @@ const TILE_T: usize = 16;
 #[cfg(target_arch = "x86_64")]
 const TILE_T_AVX2: usize = 16;
 
-/// Whether this CPU can run the unfused AVX2 kernels, checked at run time so
-/// one binary runs on every x86-64 CPU.
-///
-/// They enable AVX2 only, not FMA: fusing would round once where the portable
-/// code rounds twice, so the two builds would stop agreeing bit for bit.
+/// Whether this CPU has AVX2, checked at run time so one binary runs on
+/// every x86-64 CPU. The AVX2 builds of the hot loops enable AVX2 only, not
+/// FMA: a fused multiply-add rounds once where the portable code rounds twice,
+/// so FMA would change the output. Without it both builds do the same
+/// operations in the same order and agree bit for bit. The opt-in `fma` feature
+/// adds fused builds beside them, for every kernel but this conv: see
+/// [`crate::simd::fused_available`] and [`madd`].
 #[cfg(target_arch = "x86_64")]
 #[inline]
 pub(crate) fn avx2_available() -> bool {
     std::is_x86_feature_detected!("avx2")
-}
-
-/// Whether this CPU runs the fused builds: `x86-fma` is enabled and the CPU has
-/// both AVX2 and FMA, which are separate CPUID bits. Requiring both keeps the
-/// per-sample and the block paths on the same arithmetic, so they still agree
-/// bit for bit. Where this is false, an `x86-fma` build runs the default build's
-/// unfused kernels.
-///
-/// After the first call this is a cached relaxed load: a predictable branch.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(crate) fn fused_available() -> bool {
-    #[cfg(all(feature = "x86-fma", not(nam_rs_no_fma)))]
-    {
-        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
-    }
-    #[cfg(not(all(feature = "x86-fma", not(nam_rs_no_fma))))]
-    {
-        false
-    }
 }
 
 impl Conv1d {
@@ -234,7 +187,7 @@ impl Conv1d {
             w: hist_len,
             settled: Vec::new(),
             #[cfg(target_arch = "x86_64")]
-            kernel_build: Build::detect(),
+            avx2: avx2_available(),
         }
     }
 
@@ -268,38 +221,12 @@ impl Conv1d {
 
     /// Push one input column (`in_ch` values) and write the convolution result
     /// (`out_ch` values) into `out`.
-    ///
-    /// On x86-64 an `x86-fma` build dispatches to [`Self::process_sample_fma`]
-    /// wherever its block kernel runs fused.
     pub(super) fn process_sample(&mut self, input: &[f32], out: &mut [f32]) {
-        #[cfg(all(target_arch = "x86_64", feature = "x86-fma"))]
-        if self.kernel_build == Build::Fused && fused_available() {
-            // SAFETY: the CPU reports AVX2 and FMA.
-            unsafe { self.process_sample_fma(input, out) };
-            return;
-        }
-        self.process_sample_with::<Native>(input, out);
-    }
-
-    /// [`Self::process_sample`] compiled with FMA enabled, fused.
-    ///
-    /// # Safety
-    ///
-    /// The CPU must support FMA.
-    #[cfg(all(target_arch = "x86_64", feature = "x86-fma"))]
-    #[target_feature(enable = "fma")]
-    unsafe fn process_sample_fma(&mut self, input: &[f32], out: &mut [f32]) {
-        self.process_sample_with::<crate::simd::Fused>(input, out);
-    }
-
-    /// The body of [`Self::process_sample`], inlined into each build.
-    #[inline(always)]
-    fn process_sample_with<M: Madd>(&mut self, input: &[f32], out: &mut [f32]) {
         debug_assert_eq!(input.len(), self.in_ch);
         debug_assert_eq!(out.len(), self.out_ch);
 
         if self.hist_len == 0 {
-            self.tile_sample::<M>(input, 1, 0, out);
+            self.tile_sample(input, 1, 0, out);
             return;
         }
         self.make_room(1);
@@ -307,16 +234,14 @@ impl Conv1d {
         for (j, &x) in input.iter().enumerate() {
             self.hist[j * s + w] = x;
         }
-        self.tile_sample::<M>(&self.hist, s, w, out);
+        self.tile_sample(&self.hist, s, w, out);
         self.w += 1;
     }
 
     /// One output column from the newest input column, which sits at `w` in
     /// rows of length `s` of `src`.
-    ///
-    /// Force-inlined so the `+fma` copy fuses its multiply-add.
     #[inline(always)]
-    fn tile_sample<M: Madd>(&self, src: &[f32], s: usize, w: usize, out: &mut [f32]) {
+    fn tile_sample(&self, src: &[f32], s: usize, w: usize, out: &mut [f32]) {
         let opg = self.out_per_group;
         let ipg = self.in_per_group;
         for o in 0..self.out_ch {
@@ -330,7 +255,7 @@ impl Conv1d {
                 let back = (self.kernel - 1 - k) * self.dilation;
                 for jl in 0..ipg {
                     // jl is the local (in-group) input index; jl*kernel+k walks taps.
-                    acc = M::madd(
+                    acc = madd(
                         acc,
                         self.weights[wo + jl * self.kernel + k],
                         src[(in_base + jl) * s + w - back],
@@ -374,21 +299,12 @@ impl Conv1d {
     /// length `s` of `src`.
     fn tiles(&self, src: &[f32], s: usize, w: usize, block_out: &mut [f32], n: usize) {
         #[cfg(target_arch = "x86_64")]
-        match self.kernel_build {
-            #[cfg(feature = "x86-fma")]
-            Build::Fused if fused_available() => {
-                // SAFETY: the CPU reports AVX2 and FMA.
-                unsafe { self.tiles_avx2_fma(src, s, w, block_out, n) };
-                return;
-            }
-            Build::Avx2 | Build::Fused if avx2_available() => {
-                // SAFETY: the CPU reports AVX2.
-                unsafe { self.tiles_avx2(src, s, w, block_out, n) };
-                return;
-            }
-            _ => {}
+        if self.avx2 && avx2_available() {
+            // SAFETY: the CPU reports AVX2.
+            unsafe { self.tiles_avx2(src, s, w, block_out, n) };
+            return;
         }
-        self.tiles_with::<TILE_T, Native>(src, s, w, block_out, n);
+        self.tiles_with::<TILE_T>(src, s, w, block_out, n);
     }
 
     /// [`Self::tiles`] compiled with AVX2 enabled.
@@ -399,29 +315,11 @@ impl Conv1d {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn tiles_avx2(&self, src: &[f32], s: usize, w: usize, block_out: &mut [f32], n: usize) {
-        self.tiles_with::<TILE_T_AVX2, crate::simd::Unfused>(src, s, w, block_out, n);
-    }
-
-    /// [`Self::tiles`] compiled with AVX2 and FMA enabled, fused.
-    ///
-    /// # Safety
-    ///
-    /// The CPU must support AVX2 and FMA.
-    #[cfg(all(target_arch = "x86_64", feature = "x86-fma"))]
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn tiles_avx2_fma(
-        &self,
-        src: &[f32],
-        s: usize,
-        w: usize,
-        block_out: &mut [f32],
-        n: usize,
-    ) {
-        self.tiles_with::<TILE_T_AVX2, crate::simd::Fused>(src, s, w, block_out, n);
+        self.tiles_with::<TILE_T_AVX2>(src, s, w, block_out, n);
     }
 
     #[inline(always)]
-    fn tiles_with<const T: usize, M: Madd>(
+    fn tiles_with<const T: usize>(
         &self,
         src: &[f32],
         s: usize,
@@ -437,13 +335,13 @@ impl Conv1d {
             // a multiple of four still reuses its column across what remains.
             let group_end = (o / opg + 1) * opg;
             if o + TILE_OUT <= group_end {
-                self.tile::<TILE_OUT, T, M>(o, src, s, w, block_out, n);
+                self.tile::<TILE_OUT, T>(o, src, s, w, block_out, n);
                 o += TILE_OUT;
             } else if o + 2 <= group_end {
-                self.tile::<2, T, M>(o, src, s, w, block_out, n);
+                self.tile::<2, T>(o, src, s, w, block_out, n);
                 o += 2;
             } else {
-                self.tile::<1, T, M>(o, src, s, w, block_out, n);
+                self.tile::<1, T>(o, src, s, w, block_out, n);
                 o += 1;
             }
         }
@@ -453,7 +351,7 @@ impl Conv1d {
     /// time. The partial sums stay in registers across every tap and input
     /// channel.
     #[inline(always)]
-    fn tile<const O: usize, const T: usize, M: Madd>(
+    fn tile<const O: usize, const T: usize>(
         &self,
         o: usize,
         src: &[f32],
@@ -479,19 +377,19 @@ impl Conv1d {
         let full = n - n % T;
         let mut t = 0;
         while t < full {
-            self.tile_step::<O, T, M>(
+            self.tile_step::<O, T>(
                 o, in_base, row_len, weights, &bias, src, s, w, t, block_out, n,
             );
             t += T;
         }
         while t + 4 <= n {
-            self.tile_step::<O, 4, M>(
+            self.tile_step::<O, 4>(
                 o, in_base, row_len, weights, &bias, src, s, w, t, block_out, n,
             );
             t += 4;
         }
         while t < n {
-            self.tile_step::<O, 1, M>(
+            self.tile_step::<O, 1>(
                 o, in_base, row_len, weights, &bias, src, s, w, t, block_out, n,
             );
             t += 1;
@@ -501,7 +399,7 @@ impl Conv1d {
     /// One `O` by `T` tile starting at time step `t`; `t + T <= n`.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn tile_step<const O: usize, const T: usize, M: Madd>(
+    fn tile_step<const O: usize, const T: usize>(
         &self,
         o: usize,
         in_base: usize,
@@ -529,7 +427,7 @@ impl Conv1d {
                 for (oo, a) in acc.iter_mut().enumerate() {
                     let wt = weights[oo * row_len + jl * kernel + k];
                     for (sum, &x) in a.iter_mut().zip(column) {
-                        *sum = M::madd(*sum, wt, x);
+                        *sum = madd(*sum, wt, x);
                     }
                 }
             }
@@ -799,7 +697,7 @@ mod tests {
                 let back = (kernel - 1 - k) * dilation;
                 for j in 0..in_ch {
                     let v = if t >= back { x(t - back, j) } else { 0.0 };
-                    acc = crate::simd::kernel_madd(acc, w[(o * in_ch + j) * kernel + k], v);
+                    acc = madd(acc, w[(o * in_ch + j) * kernel + k], v);
                 }
             }
             acc
@@ -850,23 +748,9 @@ mod tests {
         }
     }
 
-    /// An `x86-fma` build only means something if the fused builds run, so this
-    /// fails on purpose on a CPU without AVX2 and FMA, as a guard that the CI step
-    /// tests the fused builds. There an `x86-fma` build runs the default build's
-    /// unfused kernels, and nothing fused is tested.
-    #[cfg(all(target_arch = "x86_64", feature = "x86-fma", not(nam_rs_no_fma)))]
-    #[test]
-    fn x86_fma_reaches_the_fused_builds() {
-        assert!(
-            fused_available(),
-            "x86-fma is enabled but the AVX2+FMA builds are not reachable"
-        );
-        assert_eq!(Build::detect(), Build::Fused);
-    }
-
     /// `process_block` and a `process_sample` loop give the same bits in whatever
-    /// build this CPU and these features choose, fused included: dense and grouped
-    /// convs, kernels up to 15, a 1x1 conv, and blocks that end in a partial tile.
+    /// build this CPU and these features choose: dense and grouped convs, kernels
+    /// up to 15, a 1x1 conv, and blocks that end in a partial tile.
     #[test]
     fn block_and_sample_agree_bit_for_bit_in_the_chosen_build() {
         // (in_ch, out_ch, kernel, dilation, groups)
@@ -959,10 +843,10 @@ mod tests {
                 w.clone(),
                 Some(bias.clone()),
             );
-            portable.kernel_build = Build::Portable;
+            portable.avx2 = false;
             let mut avx2 =
                 Conv1d::new_grouped(in_ch, out_ch, kernel, dilation, groups, w, Some(bias));
-            avx2.kernel_build = Build::Avx2;
+            avx2.avx2 = true;
             let mut t0 = 0;
             for &len in [MAX_BLOCK, 37, 1, 255, MAX_BLOCK, 3, 128]
                 .iter()
@@ -1020,9 +904,9 @@ mod tests {
                 let mut by4 = vec![0.0; out_ch * n];
                 let mut by8 = vec![0.0; out_ch * n];
                 let mut by16 = vec![0.0; out_ch * n];
-                conv.tiles_with::<4, Native>(&src, s, w0, &mut by4, n);
-                conv.tiles_with::<8, Native>(&src, s, w0, &mut by8, n);
-                conv.tiles_with::<16, Native>(&src, s, w0, &mut by16, n);
+                conv.tiles_with::<4>(&src, s, w0, &mut by4, n);
+                conv.tiles_with::<8>(&src, s, w0, &mut by8, n);
+                conv.tiles_with::<16>(&src, s, w0, &mut by16, n);
                 for i in 0..out_ch * n {
                     assert_eq!(
                         (by4[i].to_bits(), by16[i].to_bits()),

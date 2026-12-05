@@ -63,11 +63,11 @@ impl Gating {
     /// Per-sample gating. `z` has [`Self::input_rows`] elements; `out` has
     /// `bottleneck`. See the module docs for the formulas.
     ///
-    /// On x86-64 an `x86-fma` build dispatches to [`Self::process_sample_fma`]
+    /// On x86-64 an `fma` build dispatches to [`Self::process_sample_fma`]
     /// wherever the block path runs fused.
     pub(super) fn process_sample(&self, z: &[f32], out: &mut [f32]) {
-        #[cfg(all(target_arch = "x86_64", feature = "x86-fma"))]
-        if super::fused_available() {
+        #[cfg(all(target_arch = "x86_64", feature = "fma"))]
+        if crate::simd::fused_available() {
             // SAFETY: the CPU reports AVX2 and FMA.
             unsafe { self.process_sample_fma(z, out) };
             return;
@@ -75,12 +75,12 @@ impl Gating {
         self.process_sample_with::<Native>(z, out);
     }
 
-    /// [`Self::process_sample`] compiled with FMA enabled.
+    /// [`Self::process_sample`] compiled with FMA enabled, fused.
     ///
     /// # Safety
     ///
     /// The CPU must support FMA.
-    #[cfg(all(target_arch = "x86_64", feature = "x86-fma"))]
+    #[cfg(all(target_arch = "x86_64", feature = "fma"))]
     #[target_feature(enable = "fma")]
     unsafe fn process_sample_fma(&self, z: &[f32], out: &mut [f32]) {
         self.process_sample_with::<crate::simd::Fused>(z, out);
@@ -118,8 +118,8 @@ impl Gating {
     pub(super) fn process_block(&self, z: &[f32], out: &mut [f32], n: usize) {
         #[cfg(target_arch = "x86_64")]
         {
-            #[cfg(feature = "x86-fma")]
-            if super::fused_available() {
+            #[cfg(feature = "fma")]
+            if crate::simd::fused_available() {
                 // SAFETY: the CPU reports AVX2 and FMA.
                 unsafe { self.process_block_avx2_fma(z, out, n) };
                 return;
@@ -149,7 +149,7 @@ impl Gating {
     /// # Safety
     ///
     /// The CPU must support AVX2 and FMA.
-    #[cfg(all(target_arch = "x86_64", feature = "x86-fma"))]
+    #[cfg(all(target_arch = "x86_64", feature = "fma"))]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn process_block_avx2_fma(&self, z: &[f32], out: &mut [f32], n: usize) {
         self.process_block_with::<crate::simd::Fused>(z, out, n);
@@ -403,7 +403,7 @@ mod tests {
                         .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.17)
                         .collect();
                     // `want` through the dispatching per-sample entry point, which
-                    // under `x86-fma` on an FMA CPU is fused; `want_native` through
+                    // under `fma` on a CPU with AVX2 and FMA is fused; `want_native` through
                     // the portable arithmetic, which the portable block path uses.
                     let mut want = vec![0.0_f32; bn * n];
                     let mut want_native = vec![0.0_f32; bn * n];

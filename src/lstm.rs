@@ -12,6 +12,34 @@ use cell::LstmCell;
 use crate::error::Error;
 use crate::model::{LstmConfig, ModelConfig, NamModel, DEFAULT_SAMPLE_RATE};
 use crate::reader::Reader;
+use crate::simd::{Madd, Native};
+
+/// Which compiled build of the LSTM to run on x86-64.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Build {
+    /// The portable build, unfused.
+    Portable,
+    /// The AVX2 build, unfused: the same bits as `Portable`.
+    Avx2,
+    /// The AVX2 and FMA build, fused. Chosen only under `fma`.
+    Fused,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Build {
+    /// The best build this CPU can run with the enabled features: `Fused` needs
+    /// `fma`, and `--cfg nam_rs_no_fma` rules it out.
+    fn detect() -> Self {
+        if crate::simd::fused_available() {
+            Self::Fused
+        } else if crate::wavenet::avx2_available() {
+            Self::Avx2
+        } else {
+            Self::Portable
+        }
+    }
+}
 
 /// A ready-to-run LSTM, all scratch pre-allocated in [`Lstm::new`].
 #[derive(Debug)]
@@ -36,9 +64,11 @@ pub struct Lstm {
     /// Whether [`Lstm::capture_settled`] has run, i.e. whether there is a settled
     /// state for [`Lstm::restore_settled`] to copy back.
     settled_captured: bool,
-    /// Use the AVX2 build; tests clear it to compare the builds.
+    /// The builds this model may run. Set from the CPU when the model is built;
+    /// tests lower it to compare the builds. Each entry point checks the CPU
+    /// again before it trusts it.
     #[cfg(target_arch = "x86_64")]
-    avx2: bool,
+    kernel_build: Build,
 }
 
 impl Lstm {
@@ -126,7 +156,7 @@ impl Lstm {
             input_level_dbu: model.input_level_dbu(),
             output_level_dbu: model.output_level_dbu(),
             #[cfg(target_arch = "x86_64")]
-            avx2: crate::wavenet::avx2_available(),
+            kernel_build: Build::detect(),
         })
     }
 
@@ -134,12 +164,21 @@ impl Lstm {
     /// where the CPU has it; the output is bit-identical to [`Lstm::process_sample`].
     pub fn process_buffer(&mut self, io: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
-        if self.avx2 && crate::wavenet::avx2_available() {
-            // SAFETY: the CPU reports AVX2.
-            unsafe { self.process_buffer_avx2(io) };
-            return;
+        match self.kernel_build {
+            #[cfg(feature = "fma")]
+            Build::Fused if crate::simd::fused_available() => {
+                // SAFETY: the CPU reports AVX2 and FMA.
+                unsafe { self.process_buffer_avx2_fma(io) };
+                return;
+            }
+            Build::Avx2 | Build::Fused if crate::wavenet::avx2_available() => {
+                // SAFETY: the CPU reports AVX2.
+                unsafe { self.process_buffer_avx2(io) };
+                return;
+            }
+            _ => {}
         }
-        self.process_buffer_with(io);
+        self.process_buffer_with::<Native>(io);
     }
 
     /// [`Self::process_buffer`] compiled with AVX2 enabled.
@@ -150,37 +189,66 @@ impl Lstm {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn process_buffer_avx2(&mut self, io: &mut [f32]) {
-        self.process_buffer_with(io);
+        self.process_buffer_with::<crate::simd::Unfused>(io);
+    }
+
+    /// [`Self::process_buffer`] compiled with AVX2 and FMA enabled, fused.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX2 and FMA.
+    #[cfg(all(target_arch = "x86_64", feature = "fma"))]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn process_buffer_avx2_fma(&mut self, io: &mut [f32]) {
+        self.process_buffer_with::<crate::simd::Fused>(io);
     }
 
     #[inline(always)]
-    fn process_buffer_with(&mut self, io: &mut [f32]) {
+    fn process_buffer_with<M: Madd>(&mut self, io: &mut [f32]) {
         for s in io.iter_mut() {
-            *s = self.step(*s);
+            *s = self.step::<M>(*s);
         }
     }
 
     /// Process one mono sample. Allocation-free.
     ///
     /// [`Lstm::process_buffer`] is faster on x86-64 with AVX2; on aarch64 both
-    /// paths run the same code.
+    /// paths run the same code. The output is bit-identical to
+    /// [`Lstm::process_buffer`].
     pub fn process_sample(&mut self, x: f32) -> f32 {
-        self.step(x)
+        #[cfg(all(target_arch = "x86_64", feature = "fma"))]
+        if self.kernel_build == Build::Fused && crate::simd::fused_available() {
+            // SAFETY: the CPU reports AVX2 and FMA.
+            return unsafe { self.process_sample_fma(x) };
+        }
+        self.step::<Native>(x)
+    }
+
+    /// [`Self::process_sample`] compiled with FMA enabled, fused: the bits of
+    /// [`Self::process_buffer_avx2_fma`].
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support FMA.
+    #[cfg(all(target_arch = "x86_64", feature = "fma"))]
+    #[target_feature(enable = "fma")]
+    unsafe fn process_sample_fma(&mut self, x: f32) -> f32 {
+        self.step::<crate::simd::Fused>(x)
     }
 
     #[inline(always)]
-    fn step(&mut self, x: f32) -> f32 {
+    fn step<M: Madd>(&mut self, x: f32) -> f32 {
         if self.cells.is_empty() {
             return self.head_b;
         }
         let h = self.cells[0].hidden_size();
         let x0 = [x];
 
-        let out = self.cells[0].process(&x0);
+        let out = self.cells[0].process::<M>(&x0);
         self.buf_a[..h].copy_from_slice(out);
 
         for i in 1..self.cells.len() {
-            let out = self.cells[i].process(&self.buf_a[..h]);
+            let out = self.cells[i].process::<M>(&self.buf_a[..h]);
             self.buf_b[..h].copy_from_slice(out);
             std::mem::swap(&mut self.buf_a, &mut self.buf_b);
         }
@@ -473,9 +541,9 @@ mod tests {
             );
             let model = NamModel::from_json_str(&json).unwrap();
             let mut portable = Lstm::new(&model).unwrap();
-            portable.avx2 = false;
+            portable.kernel_build = Build::Portable;
             let mut avx2 = Lstm::new(&model).unwrap();
-            avx2.avx2 = true;
+            avx2.kernel_build = Build::Avx2;
             let mut t = 0;
             for len in [128_usize, 1, 37, 512, 3] {
                 let input: Vec<f32> = (t..t + len)
@@ -488,6 +556,45 @@ mod tests {
                     assert_eq!(x.to_bits(), y.to_bits(), "H={hidden} len {len} idx {i}");
                 }
                 t += len;
+            }
+        }
+    }
+
+    /// `process_buffer` and `process_sample` give the same bits in whatever build
+    /// this CPU and these features choose, fused included, padded (18, 5) or not
+    /// (16).
+    #[test]
+    fn buffer_and_sample_agree_bit_for_bit_in_the_chosen_build() {
+        for hidden in [16_usize, 18, 5] {
+            let cfg = LstmConfig {
+                input_size: 1,
+                hidden_size: hidden,
+                num_layers: 2,
+            };
+            let n = expected_weight_count(&cfg).unwrap();
+            let weights: Vec<String> = (0..n)
+                .map(|i| format!("{}", ((i * 37 % 23) as f32 - 11.0) * 0.05))
+                .collect();
+            let json = format!(
+                r#"{{"version": "0.5.4", "architecture": "LSTM",
+                    "config": {{"input_size": 1, "hidden_size": {hidden}, "num_layers": 2}},
+                    "weights": [{}]}}"#,
+                weights.join(",")
+            );
+            let model = NamModel::from_json_str(&json).unwrap();
+            let mut per_sample = Lstm::new(&model).unwrap();
+            let mut block = Lstm::new(&model).unwrap();
+            let input: Vec<f32> = (0..2000).map(|i| 0.8 * (i as f32 * 0.013).sin()).collect();
+            let want: Vec<f32> = input
+                .iter()
+                .map(|&x| per_sample.process_sample(x))
+                .collect();
+            let mut got = input;
+            for chunk in got.chunks_mut(512) {
+                block.process_buffer(chunk);
+            }
+            for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "H={hidden} idx {i}");
             }
         }
     }

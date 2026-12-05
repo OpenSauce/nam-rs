@@ -8,7 +8,7 @@
 //! weights and its state never feeds into the real units, so loops run in whole
 //! vectors and the output is unchanged.
 
-use crate::simd::madd;
+use crate::simd::Madd;
 use crate::wavenet::{sigmoid, tanh};
 
 /// `f32` lanes in one vector register: 4 in NEON, 8 in AVX2.
@@ -34,7 +34,7 @@ const _: () = assert!(LANES == 4 || LANES == 8);
 /// The accumulators stay in registers across every column, and each gate keeps
 /// its order of operations, so the tile width does not change the bits.
 #[inline(always)]
-fn project<const N: usize>(
+fn project<const N: usize, M: Madd>(
     out: &mut [f32],
     b: &[f32],
     wt: &[f32],
@@ -48,7 +48,7 @@ fn project<const N: usize>(
     for (k, &x) in xh.iter().enumerate() {
         let col = &wt[k * stride + t..k * stride + t + N];
         for (a, &w) in acc.iter_mut().zip(col) {
-            *a = madd(*a, w, x);
+            *a = M::madd(*a, w, x);
         }
     }
     out.copy_from_slice(&acc);
@@ -127,10 +127,10 @@ impl LstmCell {
     }
 
     /// Advance one timestep with input `x` (length `input_size`); returns the new
-    /// hidden state `h` (length `hidden_size`). Allocation-free; inlined into the
-    /// AVX2 build.
+    /// hidden state `h` (length `hidden_size`). Allocation-free; inlined into each
+    /// build, with `M` its multiply-add.
     #[inline(always)]
-    pub(crate) fn process(&mut self, x: &[f32]) -> &[f32] {
+    pub(crate) fn process<M: Madd>(&mut self, x: &[f32]) -> &[f32] {
         let real = self.hidden_size;
         let h = self.padded;
         let row = self.input_size + real;
@@ -147,22 +147,22 @@ impl LstmCell {
         let split = gates.len() - gates.len() % TILE;
         let (full, tail) = gates.split_at_mut(split);
         for (t, out) in full.chunks_exact_mut(TILE).enumerate() {
-            project::<TILE>(out, b, wt, xh, 4 * h, t * TILE);
+            project::<TILE, M>(out, b, wt, xh, 4 * h, t * TILE);
         }
         if !tail.is_empty() {
             debug_assert_eq!(tail.len(), 16);
-            project::<16>(tail, b, wt, xh, 4 * h, split);
+            project::<16, M>(tail, b, wt, xh, 4 * h, split);
         }
 
         // Gate order i, f, g, o; activations over whole slices, so they vectorize.
         for v in &mut gates[..2 * h] {
-            *v = sigmoid(*v);
+            *v = sigmoid::<M>(*v);
         }
         for v in &mut gates[2 * h..3 * h] {
-            *v = tanh(*v);
+            *v = tanh::<M>(*v);
         }
         for v in &mut gates[3 * h..] {
-            *v = sigmoid(*v);
+            *v = sigmoid::<M>(*v);
         }
         let (ifg, o) = gates.split_at(3 * h);
         let (i_f, g_) = ifg.split_at(2 * h);
@@ -173,7 +173,7 @@ impl LstmCell {
         }
         let hs = &mut self.h[..h];
         for j in 0..h {
-            hs[j] = o[j] * tanh(c[j]);
+            hs[j] = o[j] * tanh::<M>(c[j]);
         }
         &self.h[..real]
     }
@@ -210,6 +210,7 @@ impl LstmCell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::simd::Native;
 
     #[test]
     fn single_cell_matches_hand_computed_step() {
@@ -228,7 +229,7 @@ mod tests {
         // c = f*0 + i*g = 0.622459*0.761594 = 0.474061
         // h = o*tanh(c) = 0.5*tanh(0.474061) = 0.5*0.441510 = 0.220755
         // (hand arithmetic; 1e-3 tol — the 1e-5 gate is the parity test vs canonical NAM)
-        let h = cell.process(&[0.5]);
+        let h = cell.process::<Native>(&[0.5]);
         assert!((h[0] - 0.2208).abs() < 1e-3, "got {}", h[0]);
     }
 
@@ -247,15 +248,21 @@ mod tests {
         let gate = |g: usize| {
             let mut s = b[g];
             for (k, &v) in xh.iter().enumerate() {
-                s = madd(s, w[g * row + k], v);
+                s = Native::madd(s, w[g * row + k], v);
             }
             s
         };
         for j in 0..hidden {
-            let (i, f) = (sigmoid(gate(j)), sigmoid(gate(hidden + j)));
-            let (g, o) = (tanh(gate(2 * hidden + j)), sigmoid(gate(3 * hidden + j)));
+            let (i, f) = (
+                sigmoid::<Native>(gate(j)),
+                sigmoid::<Native>(gate(hidden + j)),
+            );
+            let (g, o) = (
+                tanh::<Native>(gate(2 * hidden + j)),
+                sigmoid::<Native>(gate(3 * hidden + j)),
+            );
             c[j] = f * c[j] + i * g;
-            h[j] = o * tanh(c[j]);
+            h[j] = o * tanh::<Native>(c[j]);
         }
     }
 
@@ -280,7 +287,7 @@ mod tests {
                     .map(|i| 0.8 * ((t * input + i) as f32 * 0.013).sin())
                     .collect();
                 unpadded_step(&w, &b, input, hidden, &x, &mut h, &mut c);
-                let got = cell.process(&x);
+                let got = cell.process::<Native>(&x);
                 assert_eq!(got.len(), hidden);
                 for (j, (a, b)) in got.iter().zip(&h).enumerate() {
                     assert_eq!(
@@ -298,10 +305,10 @@ mod tests {
         let w = vec![1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0];
         let b = vec![0.0; 4];
         let mut cell = LstmCell::new(1, 1, w, b, vec![0.0], vec![0.0]);
-        let first = cell.process(&[0.5])[0];
-        cell.process(&[0.5]); // advance state
+        let first = cell.process::<Native>(&[0.5])[0];
+        cell.process::<Native>(&[0.5]); // advance state
         cell.reset();
-        let after = cell.process(&[0.5])[0];
+        let after = cell.process::<Native>(&[0.5])[0];
         assert!((first - after).abs() < 1e-7, "{first} vs {after}");
     }
 }

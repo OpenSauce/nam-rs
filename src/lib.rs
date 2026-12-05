@@ -397,10 +397,22 @@
 //! the same bits. The LSTM stores its gate matrix transposed and pads its gates to
 //! whole vectors.
 //!
-//! The opt-in `neon-fma` feature is the one exception: on aarch64 it fuses the
-//! LSTM cell's, conv's and activation's multiply-add into NEON `fmla`. It is off
-//! by default and a no-op on other targets. It stays inside the parity bounds but
-//! is not bit-identical to the default build.
+//! The opt-in `fma` feature is the one exception. It fuses a multiply and the add
+//! that follows it into one instruction, which rounds once where the default build
+//! rounds twice. The output stays inside the parity bounds of the design contract but
+//! is not bit-identical to the default build. The feature is off by default and a
+//! no-op on every target but these two:
+//!
+//! - **aarch64**: the LSTM cell, the conv, and `tanh` and `sigmoid` are fused into
+//!   NEON `fmla`. Every aarch64 CPU has it, so this is fixed when the crate is
+//!   compiled.
+//! - **x86-64**: the LSTM cell and `tanh` and `sigmoid` are fused, in builds compiled
+//!   for AVX2 and FMA. The conv is not: fusing it made [`Model::process_sample`]
+//!   slower. The fused builds are chosen at run time, on a CPU that has both AVX2
+//!   and FMA. On a CPU that lacks either, the same binary runs the default build's
+//!   code and gives the default build's bits. So an `fma` binary runs on any x86-64
+//!   CPU, but its output on a CPU with FMA is not bit-identical to its output on one
+//!   without.
 //!
 //! In the default build, only the vectorized `tanh` and `sigmoid` change the result:
 //! by under `1e-6` on the

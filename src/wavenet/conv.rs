@@ -118,7 +118,9 @@ const TILE_T_AVX2: usize = 16;
 /// every x86-64 CPU. The AVX2 builds of the hot loops enable AVX2 only, not
 /// FMA: a fused multiply-add rounds once where the portable code rounds twice,
 /// so FMA would change the output. Without it both builds do the same
-/// operations in the same order and agree bit for bit.
+/// operations in the same order and agree bit for bit. The opt-in `fma` feature
+/// adds fused builds beside them, for every kernel but this conv: see
+/// [`crate::simd::fused_available`] and [`madd`].
 #[cfg(target_arch = "x86_64")]
 #[inline]
 pub(crate) fn avx2_available() -> bool {
@@ -238,7 +240,7 @@ impl Conv1d {
 
     /// One output column from the newest input column, which sits at `w` in
     /// rows of length `s` of `src`.
-    #[inline]
+    #[inline(always)]
     fn tile_sample(&self, src: &[f32], s: usize, w: usize, out: &mut [f32]) {
         let opg = self.out_per_group;
         let ipg = self.in_per_group;
@@ -743,6 +745,67 @@ mod tests {
                 }
             }
             t0 += len;
+        }
+    }
+
+    /// `process_block` and a `process_sample` loop give the same bits in whatever
+    /// build this CPU and these features choose: dense and grouped convs, kernels
+    /// up to 15, a 1x1 conv, and blocks that end in a partial tile.
+    #[test]
+    fn block_and_sample_agree_bit_for_bit_in_the_chosen_build() {
+        // (in_ch, out_ch, kernel, dilation, groups)
+        let cases = [
+            (1_usize, 1_usize, 1_usize, 1_usize, 1_usize),
+            (8, 8, 3, 2, 1),
+            (8, 8, 15, 1, 1),
+            (16, 16, 3, 4, 4),
+            (6, 9, 5, 3, 3),
+            (4, 5, 1, 1, 1),
+            (12, 12, 7, 1, 2),
+        ];
+        for (in_ch, out_ch, kernel, dilation, groups) in cases {
+            let wlen = out_ch * (in_ch / groups) * kernel;
+            let w: Vec<f32> = (0..wlen)
+                .map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.07)
+                .collect();
+            let bias: Vec<f32> = (0..out_ch).map(|o| o as f32 * 0.1).collect();
+            let mut per_sample = Conv1d::new_grouped(
+                in_ch,
+                out_ch,
+                kernel,
+                dilation,
+                groups,
+                w.clone(),
+                Some(bias.clone()),
+            );
+            let mut block =
+                Conv1d::new_grouped(in_ch, out_ch, kernel, dilation, groups, w, Some(bias));
+            let x = |t: usize, j: usize| ((t * in_ch + j) as f32 * 0.031).sin();
+            let mut t0 = 0;
+            for len in [MAX_BLOCK, 37, 1, 255, 3, 128] {
+                let mut want = vec![0.0; out_ch * len];
+                let mut col = vec![0.0; out_ch];
+                for t in 0..len {
+                    let input: Vec<f32> = (0..in_ch).map(|j| x(t0 + t, j)).collect();
+                    per_sample.process_sample(&input, &mut col);
+                    for (o, &v) in col.iter().enumerate() {
+                        want[o * len + t] = v;
+                    }
+                }
+                let bin: Vec<f32> = (0..in_ch)
+                    .flat_map(|j| (t0..t0 + len).map(move |t| x(t, j)))
+                    .collect();
+                let mut got = vec![0.0; out_ch * len];
+                block.process_block(&bin, &mut got, len);
+                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "{in_ch}x{out_ch} k{kernel} d{dilation} g{groups} len{len} idx{i}"
+                    );
+                }
+                t0 += len;
+            }
         }
     }
 

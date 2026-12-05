@@ -30,8 +30,37 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Clippy (fma)
+        run: cargo clippy --all-targets --features fma -- -D warnings
+
       - name: Test
         run: cargo test --all-targets
+
+      # The debug step is for the real-time-safety guard: `assert_no_alloc` is
+      # live only in debug, so it runs `rt_safety` over the fused hot paths. The
+      # release step runs the parity tests against the optimised codegen that
+      # ships, since `fma` changes rounding.
+      #
+      # On x86-64 the fused builds are chosen at run time, and on a CPU that
+      # lacks AVX2 or FMA these steps would pass without running them.
+      # `NAM_RS_REQUIRE_FMA` makes a test fail on such a runner instead.
+      - name: Test (debug, fma, rt_safety)
+        run: cargo test --features fma --test rt_safety
+        env:
+          NAM_RS_REQUIRE_FMA: "1"
+
+      - name: Test (release, fma)
+        run: cargo test --release --features fma --all-targets
+        env:
+          NAM_RS_REQUIRE_FMA: "1"
+
+      # `--cfg nam_rs_no_fma` makes an `fma` build act as on a CPU without FMA,
+      # where it runs the default build's kernels. This is the only step that
+      # runs that fallback.
+      - name: Test (release, fma, no FMA on the CPU)
+        run: cargo test --release --features fma --all-targets
+        env:
+          RUSTFLAGS: --cfg nam_rs_no_fma -D warnings
 
       - name: Doc tests
         run: cargo test --doc
@@ -40,8 +69,9 @@ jobs:
     # The block conv uses a wider tile on aarch64 (`TILE_T` in
     # `src/wavenet/conv.rs`) and none of the x86-64 AVX2 dispatch exists there,
     # so this is the only job that runs the parity and real-time-safety tests on
-    # that code. Formatting and clippy stay in `test`; `RUSTFLAGS` above still
-    # fails this job on a compiler warning that only shows on aarch64.
+    # that code. Formatting and the default-feature clippy stay in `test`;
+    # `RUSTFLAGS` above still fails this job on a compiler warning that only
+    # shows on aarch64.
     name: test (aarch64)
     runs-on: ubuntu-24.04-arm
     steps:
@@ -49,6 +79,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -56,10 +88,18 @@ jobs:
       - name: Test
         run: cargo test --all-targets
 
-      # The opt-in feature changes rounding; this is the only step that
-      # compiles it.
-      - name: Test (release, neon-fma)
-        run: cargo test --release --features neon-fma --all-targets
+      # On aarch64 `fma` compiles different code from x86-64's, so it is linted
+      # here too.
+      - name: Clippy (fma)
+        run: cargo clippy --all-targets --features fma -- -D warnings
+
+      # As on x86-64: debug for the real-time-safety guard, release for parity
+      # on the codegen that ships.
+      - name: Test (debug, fma, rt_safety)
+        run: cargo test --features fma --test rt_safety
+
+      - name: Test (release, fma)
+        run: cargo test --release --features fma --all-targets
 
       - name: Doc tests
         run: cargo test --doc
@@ -83,3 +123,6 @@ jobs:
 
       - name: Check
         run: cargo check --locked
+
+      - name: Check (fma)
+        run: cargo check --locked --features fma

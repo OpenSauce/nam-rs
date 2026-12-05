@@ -4,8 +4,7 @@
 //! `layer.rs` (the post-conv activation) and `gating.rs` (primary/secondary).
 
 use crate::error::Error;
-#[cfg(not(all(target_arch = "x86", not(target_feature = "sse2"))))]
-use crate::simd::madd;
+use crate::simd::{Madd, Native};
 
 /// The coefficients of NAM Core's `fast_tanh` (`NAM/activations.h`), which is what
 /// a file means by `Fasttanh`: see [`fasttanh`]. NAM Core writes them to 15
@@ -67,12 +66,15 @@ impl Activation {
         }
     }
 
-    #[inline]
-    pub(super) fn apply(self, x: f32) -> f32 {
+    /// `self` applied to one sample: the scalar twin of [`Self::apply_slice`].
+    ///
+    /// `M` is the multiply-add of the `tanh`/`sigmoid` polynomials.
+    #[inline(always)]
+    pub(super) fn apply<M: Madd>(self, x: f32) -> f32 {
         match self {
-            Self::Tanh => tanh(x),
+            Self::Tanh => tanh::<M>(x),
             Self::Relu => x.max(0.0),
-            Self::Sigmoid => sigmoid(x),
+            Self::Sigmoid => sigmoid::<M>(x),
             Self::LeakyRelu(slope) => {
                 if x > 0.0 {
                     x
@@ -82,23 +84,32 @@ impl Activation {
             }
             Self::HardTanh => hard_tanh(x),
             Self::Softsign => softsign(x),
-            Self::Silu => silu(x),
+            Self::Silu => silu::<M>(x),
             Self::HardSwish => hard_swish(x),
             Self::FastTanh => fasttanh(x),
         }
     }
 
     /// [`Self::apply`] over a slice. The match is outside the loop, so the
-    /// loop vectorizes; on an x86-64 CPU with AVX2 it runs the AVX2 build
-    /// (see `avx2_available`), which gives the same bits.
+    /// loop vectorizes. On an x86-64 CPU with AVX2 it runs the AVX2 build, which
+    /// gives the portable bits; under `fma` on a CPU with AVX2 and FMA, the
+    /// fused build instead.
     pub(super) fn apply_slice(self, xs: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
-        if super::avx2_available() {
-            // SAFETY: the CPU reports AVX2.
-            unsafe { self.apply_slice_avx2(xs) };
-            return;
+        {
+            #[cfg(feature = "fma")]
+            if crate::simd::fused_available() {
+                // SAFETY: the CPU reports AVX2 and FMA.
+                unsafe { self.apply_slice_avx2_fma(xs) };
+                return;
+            }
+            if super::avx2_available() {
+                // SAFETY: the CPU reports AVX2.
+                unsafe { self.apply_slice_avx2(xs) };
+                return;
+            }
         }
-        self.apply_slice_with(xs);
+        self.apply_slice_with::<Native>(xs);
     }
 
     /// [`Self::apply_slice`] compiled with AVX2 enabled.
@@ -109,24 +120,38 @@ impl Activation {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn apply_slice_avx2(self, xs: &mut [f32]) {
-        self.apply_slice_with(xs);
+        self.apply_slice_with::<crate::simd::Unfused>(xs);
+    }
+
+    /// [`Self::apply_slice`] compiled with AVX2 and FMA enabled, fused.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX2 and FMA.
+    #[cfg(all(target_arch = "x86_64", feature = "fma"))]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn apply_slice_avx2_fma(self, xs: &mut [f32]) {
+        self.apply_slice_with::<crate::simd::Fused>(xs);
     }
 
     /// Calls `f(i, self.apply(xs[i]))` for every `i`. The match is outside
     /// the loop, so each arm is its own loop and vectorizes.
     #[inline(always)]
-    pub(super) fn for_each_applied(self, xs: &[f32], mut f: impl FnMut(usize, f32)) {
+    pub(super) fn for_each_applied<M: Madd>(self, xs: &[f32], mut f: impl FnMut(usize, f32)) {
         match self {
-            Self::Tanh => xs.iter().enumerate().for_each(|(i, &x)| f(i, tanh(x))),
+            Self::Tanh => xs.iter().enumerate().for_each(|(i, &x)| f(i, tanh::<M>(x))),
             Self::Relu => xs.iter().enumerate().for_each(|(i, &x)| f(i, x.max(0.0))),
-            Self::Sigmoid => xs.iter().enumerate().for_each(|(i, &x)| f(i, sigmoid(x))),
+            Self::Sigmoid => xs
+                .iter()
+                .enumerate()
+                .for_each(|(i, &x)| f(i, sigmoid::<M>(x))),
             Self::LeakyRelu(slope) => xs
                 .iter()
                 .enumerate()
                 .for_each(|(i, &x)| f(i, if x > 0.0 { x } else { slope * x })),
             Self::HardTanh => xs.iter().enumerate().for_each(|(i, &x)| f(i, hard_tanh(x))),
             Self::Softsign => xs.iter().enumerate().for_each(|(i, &x)| f(i, softsign(x))),
-            Self::Silu => xs.iter().enumerate().for_each(|(i, &x)| f(i, silu(x))),
+            Self::Silu => xs.iter().enumerate().for_each(|(i, &x)| f(i, silu::<M>(x))),
             Self::HardSwish => xs
                 .iter()
                 .enumerate()
@@ -139,18 +164,21 @@ impl Activation {
     /// destination, so a caller need not copy first; the match is outside
     /// the loop, so it vectorizes.
     #[inline(always)]
-    pub(super) fn apply_slice_into(self, xs: &[f32], out: &mut [f32]) {
+    pub(super) fn apply_slice_into<M: Madd>(self, xs: &[f32], out: &mut [f32]) {
         match self {
-            Self::Tanh => out.iter_mut().zip(xs).for_each(|(o, &x)| *o = tanh(x)),
+            Self::Tanh => out.iter_mut().zip(xs).for_each(|(o, &x)| *o = tanh::<M>(x)),
             Self::Relu => out.iter_mut().zip(xs).for_each(|(o, &x)| *o = x.max(0.0)),
-            Self::Sigmoid => out.iter_mut().zip(xs).for_each(|(o, &x)| *o = sigmoid(x)),
+            Self::Sigmoid => out
+                .iter_mut()
+                .zip(xs)
+                .for_each(|(o, &x)| *o = sigmoid::<M>(x)),
             Self::LeakyRelu(slope) => out
                 .iter_mut()
                 .zip(xs)
                 .for_each(|(o, &x)| *o = if x > 0.0 { x } else { slope * x }),
             Self::HardTanh => out.iter_mut().zip(xs).for_each(|(o, &x)| *o = hard_tanh(x)),
             Self::Softsign => out.iter_mut().zip(xs).for_each(|(o, &x)| *o = softsign(x)),
-            Self::Silu => out.iter_mut().zip(xs).for_each(|(o, &x)| *o = silu(x)),
+            Self::Silu => out.iter_mut().zip(xs).for_each(|(o, &x)| *o = silu::<M>(x)),
             Self::HardSwish => out
                 .iter_mut()
                 .zip(xs)
@@ -161,17 +189,17 @@ impl Activation {
 
     /// The body of [`Self::apply_slice`], inlined into each build.
     #[inline(always)]
-    pub(super) fn apply_slice_with(self, xs: &mut [f32]) {
+    pub(super) fn apply_slice_with<M: Madd>(self, xs: &mut [f32]) {
         match self {
-            Self::Tanh => xs.iter_mut().for_each(|x| *x = tanh(*x)),
+            Self::Tanh => xs.iter_mut().for_each(|x| *x = tanh::<M>(*x)),
             Self::Relu => xs.iter_mut().for_each(|x| *x = x.max(0.0)),
-            Self::Sigmoid => xs.iter_mut().for_each(|x| *x = sigmoid(*x)),
+            Self::Sigmoid => xs.iter_mut().for_each(|x| *x = sigmoid::<M>(*x)),
             Self::LeakyRelu(slope) => xs
                 .iter_mut()
                 .for_each(|x| *x = if *x > 0.0 { *x } else { slope * *x }),
             Self::HardTanh => xs.iter_mut().for_each(|x| *x = hard_tanh(*x)),
             Self::Softsign => xs.iter_mut().for_each(|x| *x = softsign(*x)),
-            Self::Silu => xs.iter_mut().for_each(|x| *x = silu(*x)),
+            Self::Silu => xs.iter_mut().for_each(|x| *x = silu::<M>(*x)),
             Self::HardSwish => xs.iter_mut().for_each(|x| *x = hard_swish(*x)),
             Self::FastTanh => xs.iter_mut().for_each(|x| *x = fasttanh(*x)),
         }
@@ -197,7 +225,7 @@ impl Activation {
 /// [`sigmoid`] go through `std` instead.
 #[cfg(not(all(target_arch = "x86", not(target_feature = "sse2"))))]
 #[inline(always)]
-fn exp_parts(y: f32) -> (f32, f32) {
+fn exp_parts<M: Madd>(y: f32) -> (f32, f32) {
     const LOG2_E: f32 = std::f32::consts::LOG2_E;
     // 355/512 has 9 significant bits; LN2_LO is the rest of ln 2.
     const LN2_HI: f32 = 355.0 / 512.0;
@@ -207,19 +235,18 @@ fn exp_parts(y: f32) -> (f32, f32) {
     let y = y.clamp(-80.0, 80.0);
     let shifted = y * LOG2_E + ROUND;
     let n = shifted - ROUND;
-    #[cfg(all(target_arch = "aarch64", feature = "neon-fma"))]
-    let r = madd(madd(y, -n, LN2_HI), -n, LN2_LO);
-    #[cfg(not(all(target_arch = "aarch64", feature = "neon-fma")))]
-    let r = (y - n * LN2_HI) - n * LN2_LO;
+    // The Cody–Waite reduction, `(y - n * LN2_HI) - n * LN2_LO`: negating `n` is
+    // exact, so unfused this is that expression bit for bit.
+    let r = M::madd(M::madd(y, -n, LN2_HI), -n, LN2_LO);
     let n_bits = shifted.to_bits().wrapping_sub(ROUND.to_bits());
     let s = f32::from_bits(n_bits.wrapping_add(127) << 23);
     let mut p = 1.0 / 5040.0;
-    p = madd(1.0 / 720.0, p, r);
-    p = madd(1.0 / 120.0, p, r);
-    p = madd(1.0 / 24.0, p, r);
-    p = madd(1.0 / 6.0, p, r);
-    p = madd(0.5, p, r);
-    p = madd(1.0, p, r);
+    p = M::madd(1.0 / 720.0, p, r);
+    p = M::madd(1.0 / 120.0, p, r);
+    p = M::madd(1.0 / 24.0, p, r);
+    p = M::madd(1.0 / 6.0, p, r);
+    p = M::madd(0.5, p, r);
+    p = M::madd(1.0, p, r);
     (s, p * r)
 }
 
@@ -232,11 +259,11 @@ fn exp_parts(y: f32) -> (f32, f32) {
 /// On 32-bit x86 without SSE2 this is `std`'s `tanh` instead: see [`exp_parts`].
 #[cfg(not(all(target_arch = "x86", not(target_feature = "sse2"))))]
 #[inline(always)]
-pub(crate) fn tanh(x: f32) -> f32 {
+pub(crate) fn tanh<M: Madd>(x: f32) -> f32 {
     let a = x.abs();
     let a = if a > 9.0 { 9.0 } else { a };
-    let (s, p) = exp_parts(2.0 * a);
-    let expm1 = madd(s - 1.0, s, p);
+    let (s, p) = exp_parts::<M>(2.0 * a);
+    let expm1 = M::madd(s - 1.0, s, p);
     (expm1 / (expm1 + 2.0)).copysign(x)
 }
 
@@ -247,9 +274,9 @@ pub(crate) fn tanh(x: f32) -> f32 {
 /// [`exp_parts`].
 #[cfg(not(all(target_arch = "x86", not(target_feature = "sse2"))))]
 #[inline(always)]
-pub(crate) fn sigmoid(x: f32) -> f32 {
-    let (s, p) = exp_parts(-x);
-    1.0 / (1.0 + madd(s, s, p))
+pub(crate) fn sigmoid<M: Madd>(x: f32) -> f32 {
+    let (s, p) = exp_parts::<M>(-x);
+    1.0 / (1.0 + M::madd(s, s, p))
 }
 
 /// `tanh` where the arithmetic is x87, which the fast one cannot be built on
@@ -258,7 +285,7 @@ pub(crate) fn sigmoid(x: f32) -> f32 {
 /// gives up is vectorizing, and x87 has no vector registers to use.
 #[cfg(all(target_arch = "x86", not(target_feature = "sse2")))]
 #[inline(always)]
-pub(crate) fn tanh(x: f32) -> f32 {
+pub(crate) fn tanh<M: Madd>(x: f32) -> f32 {
     x.tanh()
 }
 
@@ -266,7 +293,7 @@ pub(crate) fn tanh(x: f32) -> f32 {
 /// `exp` for the same reason as [`tanh`].
 #[cfg(all(target_arch = "x86", not(target_feature = "sse2")))]
 #[inline(always)]
-pub(crate) fn sigmoid(x: f32) -> f32 {
+pub(crate) fn sigmoid<M: Madd>(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
@@ -290,8 +317,8 @@ fn softsign(x: f32) -> f32 {
 /// `x * 1.8e-35` where NAM Core gives 0. The two are under `2e-15` apart up to
 /// `|x| = 1e20`, which no working model produces.
 #[inline(always)]
-fn silu(x: f32) -> f32 {
-    x * sigmoid(x)
+fn silu<M: Madd>(x: f32) -> f32 {
+    x * sigmoid::<M>(x)
 }
 
 /// `Hardswish`: `x * clamp(x + 3, 0, 6) / 6`, in NAM Core's order of operations.
@@ -442,66 +469,108 @@ mod tests {
     #[test]
     fn leaky_relu_applies_slope() {
         let a = Activation::LeakyRelu(0.01);
-        assert_eq!(a.apply(2.0), 2.0);
-        assert!((a.apply(-2.0) - (-0.02)).abs() < 1e-9);
-        assert_eq!(a.apply(0.0), 0.0);
+        assert_eq!(a.apply::<Native>(2.0), 2.0);
+        assert!((a.apply::<Native>(-2.0) - (-0.02)).abs() < 1e-9);
+        assert_eq!(a.apply::<Native>(0.0), 0.0);
     }
 
     #[test]
     fn sigmoid_matches_reference() {
         // sigmoid(0) = 0.5 exactly; the rest within f32 rounding.
-        assert_eq!(Activation::Sigmoid.apply(0.0), 0.5);
+        assert_eq!(Activation::Sigmoid.apply::<Native>(0.0), 0.5);
         let want = 1.0_f32 / (1.0 + (-1.5_f32).exp());
-        assert!((Activation::Sigmoid.apply(1.5) - want).abs() < 1e-6);
+        assert!((Activation::Sigmoid.apply::<Native>(1.5) - want).abs() < 1e-6);
     }
 
     /// The largest error of `tanh` and `sigmoid` against the f64 functions,
-    /// over every 1e-4 step of `[-12, 12]`. libm's own `tanhf` is about 1e-7
-    /// off.
+    /// over every 1e-4 step of `[-12, 12]`: in the portable arithmetic, and in
+    /// the arithmetic the dispatched kernels use on this CPU, which under `fma`
+    /// is fused. libm's own `tanhf` is about 1e-7 off.
     #[test]
     fn fast_tanh_and_sigmoid_stay_close_to_f64() {
-        let (mut tanh_err, mut sigmoid_err) = (0.0_f64, 0.0_f64);
+        // [tanh, sigmoid] by [portable, dispatched].
+        let mut errs = [[0.0_f64; 2]; 2];
         for step in -120_000..=120_000 {
             let x = step as f32 * 1e-4;
             let xf = x as f64;
-            tanh_err = tanh_err.max((tanh(x) as f64 - xf.tanh()).abs());
-            sigmoid_err = sigmoid_err.max((sigmoid(x) as f64 - 1.0 / (1.0 + (-xf).exp())).abs());
+            let want = [xf.tanh(), 1.0 / (1.0 + (-xf).exp())];
+            let got = [
+                [tanh::<Native>(x), apply_as_dispatched(Activation::Tanh, x)],
+                [
+                    sigmoid::<Native>(x),
+                    apply_as_dispatched(Activation::Sigmoid, x),
+                ],
+            ];
+            for f in 0..2 {
+                for arithmetic in 0..2 {
+                    let err = (got[f][arithmetic] as f64 - want[f]).abs();
+                    errs[f][arithmetic] = errs[f][arithmetic].max(err);
+                }
+            }
         }
-        assert!(tanh_err < APPROX_ERROR_BOUND, "tanh error {tanh_err:e}");
-        assert!(
-            sigmoid_err < APPROX_ERROR_BOUND,
-            "sigmoid error {sigmoid_err:e}"
-        );
+        for (name, by_arithmetic) in ["tanh", "sigmoid"].iter().zip(errs) {
+            for (arithmetic, err) in ["portable", "dispatched"].iter().zip(by_arithmetic) {
+                assert!(
+                    err < APPROX_ERROR_BOUND,
+                    "{arithmetic} {name} error {err:e}"
+                );
+            }
+        }
     }
 
     #[test]
     fn fast_tanh_is_odd_bounded_and_exact_at_zero() {
-        assert_eq!(tanh(0.0), 0.0);
+        assert_eq!(tanh::<Native>(0.0), 0.0);
         for x in [1e-6_f32, 0.3, 1.0, 4.0, 9.0, 1e6, f32::INFINITY] {
-            assert_eq!(tanh(-x), -tanh(x), "odd at {x}");
-            assert!(tanh(x).abs() <= 1.0, "bounded at {x}");
+            assert_eq!(tanh::<Native>(-x), -tanh::<Native>(x), "odd at {x}");
+            assert!(tanh::<Native>(x).abs() <= 1.0, "bounded at {x}");
         }
-        assert!((tanh(f32::INFINITY) - 1.0).abs() < 1e-6);
-        assert!(tanh(f32::NAN).is_nan());
-        assert!(sigmoid(f32::NAN).is_nan());
+        assert!((tanh::<Native>(f32::INFINITY) - 1.0).abs() < 1e-6);
+        assert!(tanh::<Native>(f32::NAN).is_nan());
+        assert!(sigmoid::<Native>(f32::NAN).is_nan());
         // Small inputs keep their relative precision.
         for x in [1e-7_f32, 1e-5, 1e-3] {
-            assert!((tanh(x) / x - 1.0).abs() < 1e-5, "relative at {x}");
+            assert!(
+                (tanh::<Native>(x) / x - 1.0).abs() < 1e-5,
+                "relative at {x}"
+            );
         }
     }
 
-    /// The AVX2 build gives the portable bits, including for the exp-based
+    /// `apply` in the arithmetic the dispatched `apply_slice` uses on this CPU.
+    /// Outside a `+fma` build `Fused` is a correctly rounded `fmaf` call, so the
+    /// same bits as the fused kernel.
+    fn apply_as_dispatched(act: Activation, x: f32) -> f32 {
+        #[cfg(all(target_arch = "x86_64", feature = "fma"))]
+        if crate::simd::fused_available() {
+            return act.apply::<crate::simd::Fused>(x);
+        }
+        act.apply::<Native>(x)
+    }
+
+    /// The unfused AVX2 build gives the portable bits, and the fused AVX2 build
+    /// the bits of the scalar fused arithmetic, including for the exp-based
     /// functions and inputs past their clamps.
     #[test]
     fn apply_slice_builds_agree_bit_for_bit() {
         let xs: Vec<f32> = (-4000..=4000).map(|i| i as f32 * 0.01).collect();
         for act in ALL {
             let mut portable = xs.clone();
-            act.apply_slice_with(&mut portable);
+            act.apply_slice_with::<Native>(&mut portable);
+            #[cfg(target_arch = "x86_64")]
+            if super::super::avx2_available() {
+                let mut avx2 = xs.clone();
+                // SAFETY: the CPU reports AVX2.
+                unsafe { act.apply_slice_avx2(&mut avx2) };
+                for (i, (a, b)) in portable.iter().zip(&avx2).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{act:?} at {}", xs[i]);
+                }
+            }
             let mut dispatched = xs.clone();
             act.apply_slice(&mut dispatched);
-            for (i, (a, b)) in portable.iter().zip(&dispatched).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "{act:?} at {}", xs[i]);
+            for (&x, &b) in xs.iter().zip(&dispatched) {
+                let want = apply_as_dispatched(act, x);
+                assert_eq!(want.to_bits(), b.to_bits(), "{act:?} at {x}");
             }
         }
     }
@@ -513,7 +582,7 @@ mod tests {
             let mut got = xs.clone();
             act.apply_slice(&mut got);
             for (&x, &g) in xs.iter().zip(&got) {
-                assert_eq!(g, act.apply(x), "{act:?} at {x}");
+                assert_eq!(g, apply_as_dispatched(act, x), "{act:?} at {x}");
             }
         }
     }
@@ -523,9 +592,9 @@ mod tests {
         let xs: Vec<f32> = (-40..=40).map(|i| i as f32 * 0.25).collect();
         for act in ALL {
             let mut got = vec![0.0; xs.len()];
-            act.apply_slice_into(&xs, &mut got);
+            act.apply_slice_into::<Native>(&xs, &mut got);
             for (&x, &g) in xs.iter().zip(&got) {
-                assert_eq!(g, act.apply(x), "{act:?} at {x}");
+                assert_eq!(g, act.apply::<Native>(x), "{act:?} at {x}");
             }
         }
     }
@@ -546,7 +615,7 @@ mod tests {
             let want = fixture_samples(&format!("expected_activation_{stem}.json"));
             assert_eq!(xs.len(), want.len());
             for (&x, &w) in xs.iter().zip(&want) {
-                let got = act.apply(x);
+                let got = act.apply::<Native>(x);
                 assert_eq!(got, w, "{act:?} at {x}");
             }
         }
@@ -562,7 +631,7 @@ mod tests {
         let want = fixture_samples("expected_activation_silu.json");
         assert_eq!(xs.len(), want.len());
         for (&x, &w) in xs.iter().zip(&want) {
-            let got = Activation::Silu.apply(x);
+            let got = Activation::Silu.apply::<Native>(x);
             // NAM Core's own `expf` is not exact either: allow it the same bound.
             let limit = 2.0 * APPROX_ERROR_BOUND * f64::from(x.abs()) + f64::from(f32::EPSILON);
             let err = f64::from((got - w).abs());
@@ -589,9 +658,9 @@ mod tests {
     #[test]
     fn new_activations_keep_nan() {
         for (act, _) in ORACLED {
-            assert!(act.apply(f32::NAN).is_nan(), "{act:?}");
+            assert!(act.apply::<Native>(f32::NAN).is_nan(), "{act:?}");
         }
-        assert!(Activation::FastTanh.apply(1e20).is_nan());
-        assert!(Activation::Softsign.apply(f32::INFINITY).is_nan());
+        assert!(Activation::FastTanh.apply::<Native>(1e20).is_nan());
+        assert!(Activation::Softsign.apply::<Native>(f32::INFINITY).is_nan());
     }
 }

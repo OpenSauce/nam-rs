@@ -16,11 +16,18 @@ categories = ["multimedia::audio"]
 exclude = ["tests/", ".github/", ".gitmodules", "examples/bench_compare.rs", "CLAUDE.md"]
 
 [features]
-# Opt-in aarch64-only feature: fuse the LSTM cell's, WaveNet conv's and
-# activation multiply-add into NEON `fmla`. It changes rounding, so it is not
-# bit-identical to the default build and is off by default. It is a no-op on
-# other targets. See `src/simd.rs`.
-neon-fma = []
+# Opt-in: fuse the multiply-add, which changes rounding, so the output is not
+# bit-identical to the default build. It stays within the parity bounds. Off by
+# default, and a no-op on targets other than these two:
+#
+# - aarch64: the LSTM cell, the WaveNet conv and the activations fuse into NEON
+#   `fmla`, chosen at compile time.
+# - x86-64: the LSTM cell and the activations fuse through `+fma` builds chosen
+#   at run time on a CPU with AVX2 and FMA. On a CPU that lacks either, the same
+#   binary runs the default build's code and gives its bits.
+#
+# See `src/simd.rs`.
+fma = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -40,3 +47,8 @@ harness = false
 
 [profile.release]
 lto = true
+
+# `--cfg nam_rs_no_fma` makes an `fma` build on x86-64 act as on a CPU without
+# FMA, so its fallback can be tested and benchmarked on an FMA machine.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(nam_rs_no_fma)"] }
